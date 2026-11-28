@@ -887,6 +887,21 @@ class Battle:
                 self.stacks(("p", owner), args[0]) or self.stacks(("t", self.team_of(owner)), args[0]))
             v = args[1] * n
             return min(v, args[2]) if len(args) > 2 and args[2] > 0 else v
+        if at == 15 and len(args) >= 4:
+            # share of the other players' property in one row of the owner's court, capped: args[0] 1 = front
+            # row, 2 = back row (5302 Fireworks: "Spirit increases by 50 % of each other player's Spirit in the
+            # same row, up to 100 %" = [1 / 2, 13, 5000, 10000]; club boss capture: his block crit damage +1.0)
+            if self._copying:
+                return 0.0
+            team = self.team_of(owner)
+            front = self.front.get(team, set())
+            row = [p for p in self.court(team) if p != owner and ((p in front) == (args[0] == 1))]
+            self._copying = True
+            try:
+                v = sum(self.attr(p, args[1]) for p in row) * 10000 * args[2] / 10000
+            finally:
+                self._copying = False
+            return min(v, args[3]) if args[3] > 0 else v
         if at == 13 and len(args) >= 3:  # share of the caster's current property, capped
             # Garena uses the caster's buffed value (captures: Oikawa SF 55015426 gave teammates the
             # full +1.0 Strength cap); buffs that copy stats are left out of it to avoid loops
