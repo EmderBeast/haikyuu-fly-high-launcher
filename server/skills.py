@@ -102,6 +102,12 @@ USE_UP = False  # an armed buff stays when its lent skill has run (Garena never 
 OWN_CLOCKS = False  # OverlayType 1 stacks with their own duration: no gain on the captures so far
 GRANTED = True  # armed buffs lend skills (False: the older "armed buff turns into its inner buff")
 STAMINA = 8  # property id
+PROP_TP7_TOUCH = True  # TimePoint 7 property-only skills are checked at every touch, last
+PROP_KEYS = {"GetProperty", "GetOwnTeamProperty", "ComeOnPlayer"}
+PROP_SECOND_PASS = True  # property-only start skills are checked again after the start buffs
+CHAIN_TRIGGERS = True  # Before/AfterSkills check their own triggers
+LAST_SCORING_TOUCH = True  # LastFormula at RoundEnd = the scoring team's last touch
+TA_FIRST = 300  # TA0-TA22 (PropertyType 300-322): per-match counters that buffs write and other buffs read
 FATIGUE_20, FATIGUE_50, FATIGUE_IMMUNE = 20019, 20020, 20021
 FORMULA_UNIT = {1: T_SERVE, 2: T_DIG_SERVE, 3: T_SAVE, 4: T_SET_TOUCH, 5: T_SPIKE, 6: T_BLOCK, 7: T_DIG_SPIKE,
                 8: T_DIG_NO_ATTACK}
@@ -157,6 +163,13 @@ BOND_SKILL_IDS: dict[int, set] = {}
 for _r in (_load("trammelskill") if (CFG / "trammelskill.json").exists() else []):
     BOND_SKILL_IDS.setdefault(_r["TrammelID"], set()).add(_r["SkillListID"])
 AVAILABLE = bool(SKILLS and BUFFS)
+# behaviour skill -> the skills that put it in with OverrideSkill
+OVERRIDDEN_BY: dict[int, list[int]] = {}
+for _sid, _s in SKILLS.items():
+    for _e in _s.get("SkillEffect") or []:
+        if isinstance(_e, dict) and _e.get("Key") == "OverrideSkill":
+            OVERRIDDEN_BY.setdefault(_num(_e.get("V1")), []).append(_sid)
+
 # skills that only run as part of another one (Before/AfterSkill, OverrideSkill, LetSkillCD targets)
 # or carry the touch itself (SkillBehaviour): never fired on their own
 # buffs some skill waits for: "getbuff" (IGetBuff) / "buffdown" (BuffNumberDecrease) -> buff ids
@@ -226,6 +239,7 @@ class Buff:
     lefts: list | None = None  # OverlayType 1: remaining duration of every stack (each has its own clock)
     snap: int | None = None  # ArgsType 10: stacks of the counted buff when this buff was given
     wide: bool = False  # given to a group (team, row, ...), not just to the caster himself
+    fixed: float | None = None  # TA buffs: the value of one stack, worked out when the buff was given
 
 
 @dataclass
@@ -537,6 +551,13 @@ class Battle:
             if own_clock:
                 b.lefts = [left] * b.stacks
         b.wide = self._wide
+        tg = _flat(row.get("ModifyTarget"))
+        if _num(row.get("Type")) == 2 and tg and all(t >= TA_FIRST for t in tg):
+            # a TA property (300+, a per-match counter such as "stamina lost on 5102's entry"): Garena keeps
+            # the value it had when given (5102 After-School: TA3 = 50 % of the stamina then, read by 51023143;
+            # club boss capture: Korai's Basic Stats +998 = 27 per point x the 50 stamina he lost)
+            b.fixed = None
+            b.fixed = self._buff_value(b, entity[1] if entity[0] == "p" else min(self.members(entity[1])))
         if _num(row.get("ArgsType")) == 10:
             a = self._args(row)
             who = entity[1] if entity[0] == "p" else None
@@ -843,8 +864,17 @@ class Battle:
         """Magnitude (x10000 units) of one stack of b, by ArgsType."""
         args = self._args(b.row)
         at = _num(b.row.get("ArgsType"), 1)
-        if at == 3 and len(args) >= 2:  # ratio of the owner's own property
-            return self.attr(owner, args[0], raw=True) * 10000 * args[1] / 10000
+        if b.fixed is not None:
+            return b.fixed
+        if at == 3 and len(args) >= 2:  # ratio of the owner's own property, capped at args[2]
+            # stamina (8) is the current stamina; a TA property (300+) is made of buffs, so it is read with
+            # them (5302 [315, 10000]: +1600 flat = TA15; 235102145 [304, 33, 3000]: 0.33 % per point, max 30 %)
+            if args[0] == STAMINA:
+                base = self.energy.get(owner, ENERGY_MAX)
+            else:
+                base = self.attr(owner, args[0], raw=args[0] < TA_FIRST)
+            v = base * 10000 * args[1] / 10000
+            return min(v, args[2]) if len(args) > 2 and args[2] > 0 else v
         if at == 9 and len(args) >= 2:  # per stack of a buff the owner has right now, up to args[2]
             # (57013152: Awareness and Reflex +20 % per [Well-Rounded], at most 300 %)
             n = self.stacks(("p", owner), args[0]) or self.stacks(("t", self.team_of(owner)), args[0])
@@ -864,7 +894,8 @@ class Battle:
                 return 0.0
             self._copying = True
             try:
-                v = self.attr(b.caster, args[0]) * 10000 * args[2] / 10000
+                prop = self.energy.get(b.caster, ENERGY_MAX) if args[0] == STAMINA else self.attr(b.caster, args[0])
+                v = prop * 10000 * args[2] / 10000
             finally:
                 self._copying = False
             return min(v, args[3]) if len(args) > 3 and args[3] > 0 else v
@@ -941,7 +972,10 @@ class Battle:
         if key == "RoundEnd":
             return ctx.event == "end"
         if key == "Score":
-            return ctx.event == "end" and ctx.scorer == team
+            # Args 1: the other side scored (skill texts of all 16 such triggers: "when your side loses a point",
+            # "when your side concedes"; club boss capture: 5102's 51025431 / 51025451 never came, the boss
+            # never scored)
+            return ctx.event == "end" and ctx.scorer == (1 - team if arg == 1 else team)
         if key == "TeamBeat":
             # "when your Lineup Specialty counters the opponent's" (skill texts); in the captures bond
             # 1213 ran only in the one match where the home specialty countered
@@ -1066,6 +1100,12 @@ class Battle:
         if key == "LastFormula":
             h = self.history[-2] if ctx.event == "after" and len(self.history) > 1 else (
                 self.history[-1] if self.history else None)
+            if ctx.event == "end" and LAST_SCORING_TOUCH:
+                # at the end of a rally: the touch that won the point, not the other side's failed answer to
+                # it (club boss capture: 6113017 "+12 stamina when he scores with a spike" came after each
+                # of Korai's scoring spikes although the boss's failed dig was the last touch)
+                # (and the boss's block without touch before it): the scoring team's last touch
+                h = next((x for x in reversed(self.history) if x[0] == ctx.scorer), None)
             return h[2] if h else 0
         if key == "Link":
             return ctx.link == arg
@@ -1167,7 +1207,13 @@ class Battle:
             # stamina cost of the skill I touch with (x10000): "when he uses skills" asks for more than 1
             if not me or ctx.event not in ("touch", "after", "crit"):
                 return 0
-            return max(_flat(SKILLS.get(ctx.skill_id, {}).get("EnergyCostList")) or [0])
+            cost = max(_flat(SKILLS.get(ctx.skill_id, {}).get("EnergyCostList")) or [0])
+            if not cost and ctx.skill_id in OVERRIDDEN_BY:
+                # a behaviour skill (Type 10) put in by OverrideSkill costs nothing itself; the skill that put it
+                # in pays (club boss capture: Korai's serve 57012121, from 57012111 with cost 10000, gave
+                # 57016111 "+0.5 power when he uses skills" its stack like his other skill touches)
+                cost = max(max(_flat(SKILLS.get(p_, {}).get("EnergyCostList")) or [0]) for p_ in OVERRIDDEN_BY[ctx.skill_id])
+            return cost
         if key == "BuffNumberChange":  # see _buff_changed: the count the buff has now
             if ctx.event != "pbuff" or arg not in self._pbuff:
                 return 0
@@ -1443,6 +1489,14 @@ class Battle:
                     ctx.skill_id = v1
                     self._run(row, owner, level, ctx, check=False)
 
+    def _chain_ok(self, skill: dict, owner: int, ctx: Ctx) -> bool:
+        """A Before/AfterSkill still needs its own triggers (no cooldown or stamina check). Club boss capture:
+        11093141 (1109) ran with Korai's attack and its BeforeSkill 11095221 gave him +15 % Awareness, but
+        11095231 (team 11090001 > 2, there were 1) and the AfterSkill 11095241 (11095211 on himself) did not."""
+        if not CHAIN_TRIGGERS or not skill.get("Trigger"):
+            return True
+        return self._passes(skill, owner, ctx)
+
     def _run(self, skill: dict, owner: int, level: int, ctx: Ctx, check: bool = True) -> bool:
         sid = skill["ID"]
         if check:
@@ -1454,11 +1508,11 @@ class Battle:
             if not self._passes(skill, owner, ctx):
                 return False
         for before in _flat(skill.get("BeforeSkill")):
-            if before in SKILLS:
+            if before in SKILLS and self._chain_ok(SKILLS[before], owner, ctx):
                 self._run(SKILLS[before], owner, level, ctx, check=False)
         self._effects(skill, owner, level, ctx)
         for after in _flat(skill.get("AfterSkill")):
-            if after in SKILLS:
+            if after in SKILLS and self._chain_ok(SKILLS[after], owner, ctx):
                 self._run(SKILLS[after], owner, level, ctx, check=False)
         cost = max(_flat(skill.get("EnergyCostList")) or [0]) / 10000
         if cost:
@@ -1513,6 +1567,11 @@ class Battle:
             return "over"
         if keys & TOUCH_KEYS:
             return Battle._touch_event(skill, keys)
+        if PROP_TP7_TOUCH and _num(skill.get("TimePoint")) == 7 and keys <= PROP_KEYS:
+            # TimePoint 7 = when the properties change: checked at every touch, after the touch's other skills
+            # (club boss capture, rally 0 frame 9: 57013163 "+0.5 crit damage when Korai's crit rate is over
+            # 100 %" came with his serve, right after 57018131 / 11093146 had raised the rate)
+            return "touch"
         return "start"
 
     @staticmethod
@@ -1529,15 +1588,16 @@ class Battle:
             return "after"
         return "after" if tp in (4, 5, 6, 8, 9) else "touch"
 
-    def fire(self, ctx: Ctx, owners=None):
-        """Check every passive skill that belongs to this event, for all owners (default: everyone)."""
+    def fire(self, ctx: Ctx, owners=None, only=None):
+        """Check every passive skill that belongs to this event, for all owners (default: everyone);
+        only: a test a skill must pass to be checked (e.g. the property checks of a second start pass)."""
         rows = []
         for pid in (owners if owners is not None else self.cards):
             for skill, lv in self.skills.get(pid, []):
                 stype = _num(skill.get("Type"))
                 if stype & DRIVING or (not skill.get("Trigger") and skill["ID"] in CHAINED):
                     continue
-                if self.event_of(skill) != ctx.event:
+                if self.event_of(skill) != ctx.event or (only and not only(skill)):
                     continue
                 rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, None))
             if GRANTED:
@@ -1550,6 +1610,9 @@ class Battle:
             rows.sort(key=lambda r: (_num(r[2].get("TimePoint"), 0), r[0]))
         else:
             rows.sort(key=lambda r: r[0])
+        if PROP_TP7_TOUCH:  # property checks (TimePoint 7) last: they look at what the others gave
+            rows.sort(key=lambda r: _num(r[2].get("TimePoint")) == 7 and
+                      {t.get("Key") for t in r[2].get("Trigger") or []} <= PROP_KEYS)
         for _, pid, skill, lv, armed in rows:
             if armed and not self.stacks(armed[0], armed[1]):
                 continue  # the armed buff is gone meanwhile
@@ -1716,6 +1779,12 @@ class Battle:
                 self.slot[p] = self.slot.pop(old)
         self._follow_lineup(subs)  # substitutions change the active bonds from this rally on
         self.fire(Ctx("start"))
+        if PROP_SECOND_PASS:
+            # skills that only ask for a property (GetProperty, "when Awareness exceeds 100 %") are checked
+            # again once the rally-start buffs are on: club boss capture, rally 0 frame 9: 57013163 (+0.5 crit
+            # damage when Korai's crit rate is over 100 %) came right after 57018131 / 11093146 raised it
+            self.fire(Ctx("start"), only=lambda sk: {t.get("Key") for t in sk.get("Trigger") or []}
+                      <= {"GetProperty", "GetOwnTeamProperty", "ComeOnPlayer"})
 
     def before_touch(self, pid: int, formula: int, link: int, skill_id: int) -> Ctx:
         ctx = Ctx("touch", pid, formula, link, skill_id=skill_id)
@@ -1854,7 +1923,7 @@ class Battle:
 
     # ------------------------------------------------ re-simulation support
     def snapshot(self):
-        return ({e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide) for k, b in have.items()}
+        return ({e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}
                  for e, have in self.buffs.items()},
                 {k: list(v) for k, v in self.cd.items()}, dict(self.energy), list(self.morale),
                 set(self.on_court), set(self.was_on_court), list(self.morale_active),
@@ -1869,7 +1938,7 @@ class Battle:
         self.spent, self.healed, self._paid = dict(more[2]), dict(more[3]), dict(more[4])
         self.slot, self.points = dict(slot), list(points)
         self.ever_on_court, self.behind_libero = set(ever), set(behind)
-        self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide) for k, b in have.items()}
+        self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}
                       for e, have in buffs.items()}
         self.cd = {k: list(v) for k, v in cd.items()}
         self.energy, self.morale = dict(energy), list(morale)

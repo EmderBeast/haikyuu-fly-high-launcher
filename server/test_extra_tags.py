@@ -44,5 +44,26 @@ if CAPTURE.exists():
     skills.Battle.rally_end = orig
     check("club boss replay: [Well-Rounded] full (10) by the third rally as on Garena", stacks[2] == 10 and stacks[-1] == 10, stacks)
 
+if CAPTURE.exists():
+    # TA properties (300+): 5302's +1600 flat (TA15 cap) and 5102 After-School's +998 (27 per stamina point lost)
+    # on Korai's Power ATK, as in the club boss capture's property changes
+    seen = {}
+    orig_ck = skills.Battle.crit_known
+
+    def crit_known(self, ctx, crit):
+        r = orig_ck(self, ctx, crit)
+        if ctx.actor == 0 and ctx.formula == 5:
+            base = self.stats[0][1]
+            for b in self._active(0):
+                if b.id in (53025421, 51023143):
+                    pct = skills._num(b.row.get("ModifyType"), 1) == 2
+                    v = self._buff_value(b, 0) * b.stacks
+                    seen[b.id] = round(base * v / 10000 if pct else v / 10000)
+        return r
+    skills.Battle.crit_known = crit_known
+    C.replay(*C.matches_in(CAPTURE)[6], [])
+    skills.Battle.crit_known = orig_ck
+    check("TA buffs on Korai's Power ATK as on Garena (+1600, +998)", seen.get(53025421) == 1600 and seen.get(51023143) == 998, seen)
+
 print(f"\n{sum(checks)}/{len(checks)} checks passed")
 raise SystemExit(0 if all(checks) else 1)

@@ -132,6 +132,8 @@ SETTINGS = {
     0x2111: ("PersonalChatFrameSetC2S", "PersonalChatFrameSetS2C", "chat_frame_id", False),
 }
 TIMED = {0x2106, 0x210B, 0x2111}  # values that can be time-limited unlocks
+# PersonalInfoS2C field of each choice where its name differs from the request's
+PROFILE_FIELDS = {0x2108: "show_player_inst_ids", 0x2109: "show_banner_id", 0x210A: "show_badge_ids", 0x210B: "title_id"}
 
 
 def _choices(gid: int) -> dict:
@@ -297,10 +299,40 @@ def info_message(gid: int, acc, body: bytes) -> bytes:
     touched = _choices(gid).get("touched") or []
     if touched:  # profile items the player has looked at (0x210E): their red dot stays away
         fields += [(14, 0, i) for i in touched]
+    # the profile choices (icon, frame, sentence, showcase, banner, badges, title, birthday, chat frame, gender):
+    # before 28.11.2026 they were kept but not sent at login, so after a restart the profile showed the baseline's
+    info = P.PersonalInfoS2C.FromString(wire.build(sorted(fields, key=lambda x: x[0])))
+    for msg_id, (_, _, field, rep) in SETTINGS.items():
+        v = chosen(gid, msg_id)
+        if v is None:
+            continue
+        name = PROFILE_FIELDS.get(msg_id, field)
+        if rep:
+            getattr(info, name)[:] = v
+        else:
+            setattr(info, name, v)
+    sex = _choices(gid).get("sex")
+    if sex:
+        info.sex_type, info.last_set_sex = sex["sex"], sex["time"]
+    fields = wire.parse(info.SerializeToString())
     own = pvp.state().get("profile", {}).get(str(gid), {}).get("2104")
     if own:  # the name the player chose (0x2104)
         fields = [x for x in fields if x[0] not in (3, 12)] + [(3, 2, own["name"].encode()), (12, 0, own["times"])]
     return wire.build(sorted(fields, key=lambda x: x[0]))
+
+
+MSG_SEX = 0x2103
+
+
+async def handle_sex(client, pb: bytes):
+    """0x2103 PersonalSexSetC2S{sex} -> PersonalSexSetS2C{err, sex, last_set_sex}. Had no handler (empty reply).
+    No capture: assumed every change is accepted, last_set_sex = now; kept and sent at login (sex_type,
+    last_set_sex of PersonalInfoS2C)."""
+    sex = P.PersonalSexSetC2S.FromString(pb).sex
+    now = int(time.time())
+    _choices(client.gid)["sex"] = {"sex": int(sex), "time": now}
+    pvp.save()
+    await client.send_packet(MSG_SEX, P.PersonalSexSetS2C(sex=sex, last_set_sex=now).SerializeToString())
 
 
 async def handle_wallpaper_set(client, pb: bytes):
@@ -388,6 +420,7 @@ async def handle_touch(client, pb: bytes):
 
 HANDLERS = {m: _handler(m) for m in SETTINGS}
 HANDLERS[MSG_TOUCH] = handle_touch
+HANDLERS[MSG_SEX] = handle_sex
 HANDLERS[MSG_WALLPAPER_SET] = handle_wallpaper_set
 HANDLERS[MSG_WALLPAPER_EQUIP] = handle_wallpaper_equip
 HANDLERS[MSG_OTHER] = handle_other

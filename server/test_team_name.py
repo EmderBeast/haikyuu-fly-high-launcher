@@ -52,6 +52,15 @@ async def main():
     check("line-ups untouched", len(formations) > 0)
     await server.MESSAGE_HANDLERS[0x0B05](c, P.TeamNameC2S(formation_name=P.FormationName(lineup=1, name=" ")).SerializeToString())
     check("empty name: refused", P.TeamNameS2C.FromString(c.sent[-1][1]).error != 0)
+    # extra line-up of a mode (0x0B06)
+    ch = P.ExtraLineUpChosen(line_up_type=2, line_up_chosen=3)
+    await server.MESSAGE_HANDLERS[0x0B06](c, P.TeamExtraLineUpChosenC2S(chosen=ch).SerializeToString())
+    r = P.TeamExtraLineUpChosenS2C.FromString(c.sent[-1][1])
+    check("extra line-up: echoed", r.error == 0 and r.chosen.line_up_type == 2 and r.chosen.line_up_chosen == 3)
+    await server.MESSAGE_HANDLERS[0x0B06](c, P.TeamExtraLineUpChosenC2S(chosen=P.ExtraLineUpChosen(line_up_type=2, line_up_chosen=1)).SerializeToString())
+    ex = [e for e in P.TeamInfoS2C.FromString(c.account.team_info()).extra_line_up_chosens if e.line_up_type == 2]
+    check("extra line-up: kept, one per type", len(ex) == 1 and ex[0].line_up_chosen == 1)
+
     print(f"\n{sum(checks)}/{len(checks)} checks passed")
     raise SystemExit(0 if all(checks) else 1)
 

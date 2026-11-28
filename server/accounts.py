@@ -554,6 +554,16 @@ class Account:
         self.team = wire.build(out)
         self.save()
 
+    def set_extra_chosen(self, entry: bytes):
+        """Stores an ExtraLineUpChosen {1=line_up_type 2=line_up_chosen} (0x0B06) in TeamInfoS2C.extra_line_up_chosens
+        (field 5), in place of the one of the same line-up type."""
+        kind = wire.get(wire.parse(entry), 1, 0)
+        out = [(n, w, v) for n, w, v in wire.parse(self.team_info())
+               if not (n == 5 and wire.get(wire.parse(v), 1, 0) == kind)]
+        out.append((5, 2, entry))
+        self.team = wire.build(out)
+        self.save()
+
     def set_formation_name(self, entry: bytes):
         """Stores a FormationName {1=lineup 2=name} (0x0B05) in TeamInfoS2C.formation_name_sli (field 3),
         in place of the one of the same line-up."""

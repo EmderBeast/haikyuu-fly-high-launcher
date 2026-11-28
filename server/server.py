@@ -1891,6 +1891,18 @@ def refresh_snapshots(client: GameClient):
     pvp.save()
 
 
+async def handle_extra_chosen(client: GameClient, pb_data: bytes):
+    """0x0B06 TeamExtraLineUpChosenC2S{1=chosen{line_up_type, line_up_chosen}} -> S2C{1=chosen 2=error}: which
+    line-up a mode with its own line-up type uses (FormationMessageHandler::RequestSaveExtraLineupChosen). Had no
+    handler (empty reply: the client kept nothing). The client puts the reply's entry in place of the one of the
+    same type (FormationData.UpdateExtraChosen); kept per account in TeamInfoS2C.extra_line_up_chosens.
+    No capture: assumed every request is accepted."""
+    chosen = matches.P.TeamExtraLineUpChosenC2S.FromString(pb_data).chosen
+    client.account.set_extra_chosen(chosen.SerializeToString())
+    log.info(f"  TEAM extra line-up type {chosen.line_up_type} -> {chosen.line_up_chosen}")
+    await client.send_packet(0x0B06, matches.P.TeamExtraLineUpChosenS2C(chosen=chosen).SerializeToString())
+
+
 async def handle_team_name(client: GameClient, pb_data: bytes):
     """0x0B05 TeamNameC2S{1=formation_name{lineup, name}} -> TeamNameS2C{1=error 2=formation_name}. Had no
     handler (empty reply: the client got no name back and the line-up kept its old name). No capture: assumed
@@ -1973,6 +1985,7 @@ MESSAGE_HANDLERS = {
     0x0203: handle_flag_set,
     0x0B02: handle_team_save,
     0x0B05: handle_team_name,
+    0x0B06: handle_extra_chosen,
     0x030F: handle_pause,
     0x1103: handle_tokyo_reward,
 }

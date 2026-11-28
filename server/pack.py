@@ -184,4 +184,35 @@ async def _use_choice(client, item_id: int, number: int, picks):
     log.info(f"  ITEM USE {item_id} x{number} (selection {picks}): {[s.conf_id for s in specs]} {plain}")
 
 
-HANDLERS = {MSG_ITEM_USE: handle_item_use}
+# --- selling (0x0803) -------------------------------------------------------------------------------------
+# PackItemSaleC2S{inst_id, number} -> PackItemSaleS2C{error, currency{conf_id, number}}. Had no handler: the
+# empty reply has currency conf_id 0, so ItemSellViewLogic::OnItemSaled found no item and the sell window
+# stayed. From the client (ItemSellViewLogic::BuildViewData): an item of item.json with Sale 1 sells for
+# Price per piece in the item Getcurrent; the reply's currency is the amount received. Assumed (no capture):
+# the item and the currency change go out as 0x0402 before the reply; not sellable / not enough -> FAILED.
+MSG_ITEM_SALE = 0x0803
+
+
+async def handle_item_sale(client, pb: bytes):
+    req = P.PackItemSaleC2S.FromString(pb)
+    acc = client.account
+    item_id = acc.item_by_inst(req.inst_id)
+    row = ITEMS.get(item_id) or {}
+    number = max(1, req.number)
+    price, currency = row.get("Price"), row.get("Getcurrent")
+    have = acc.item_count(item_id) if item_id else 0
+    if row.get("Sale") != 1 or not isinstance(price, int) or price < 0 or not isinstance(currency, int)             or currency <= 0 or have < number:
+        log.info(f"  ITEM SALE inst {req.inst_id} ({item_id}) x{number}: refused")
+        await client.send_packet(MSG_ITEM_SALE, P.PackItemSaleS2C(error=P.FAILED).SerializeToString())
+        return
+    await client.send_packet(MSG_ITEM_CHANGE, wire.build([(1, 2, acc.set_item(item_id, have - number))]))
+    gain = price * number
+    await pvp.HOOKS["grant_rewards"](client, [(currency, gain)], False)
+    acc.save()
+    out = P.PackItemSaleS2C()
+    out.currency.conf_id, out.currency.number = currency, gain
+    await client.send_packet(MSG_ITEM_SALE, out.SerializeToString())
+    log.info(f"  ITEM SALE {item_id} x{number}: +{gain} of {currency}")
+
+
+HANDLERS = {MSG_ITEM_USE: handle_item_use, MSG_ITEM_SALE: handle_item_sale}
