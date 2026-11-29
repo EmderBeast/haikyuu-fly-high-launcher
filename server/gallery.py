@@ -15,8 +15,10 @@ GalleryInUtils) and the captured account:
 Annahmen:
   - the items of a reached row (GalleryReward, pairs 8 = item, 16 = number) are credited without a second
     pop-up; rows of RewardType 1 (a stat share, [8, 1, 16, 5, 24, 100000]) credit nothing here
-  - 0x1D02 (school rewards, galleryreward TargetNum 100-1200) is left as before: its condition is not shown
-    by the client and the captured account has claimed none
+  - 0x1D02 (school rewards, galleryreward TargetNum 100-1200) is left as before: the client
+    (PlayerGalleryViewLogic::OnGalleryAwardEvent) sends it only for rows with PlayerGallerySchool.unlockNum >=
+    TargetNum, and unlockNum counts the school's characters the account has had (PlayerGalleryUtils.InitData /
+    UpdateData) - at most 64 (school 11), so no row is reachable and the request is never sent
 """
 import json
 import logging

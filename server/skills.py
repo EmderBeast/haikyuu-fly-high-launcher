@@ -60,6 +60,16 @@ STAMINA_FORMS = True  # stamina buffs with a duration or with ArgsType 3 / 9 / 1
 STAMINA_COUNTERS = True  # AddBuffByTeamEnergyCost / AddBuffByPropertyCostByLevel count stamina spent / regained
 LOSE_DEBUFF_EVENT = True  # ILoseDeBuff: checked for the holder for every stack of a debuff he loses
 TAG_KEYS = {"GetBuffTag", "LoseBuffTag", "HaveBuffTag"}  # their Value names the tag (none = tag 0)
+# trigger keys that never keep an ultimate out of a window (none of them is a failed_condition in the 3741
+# captured windows with failed_skill_infos)
+WINDOW_IGNORED: set = set()
+WINDOW_ORDER = ("energy", "cd", "trigger")  # which reason Garena names first
+LATE_CROSSING_CD = True  # see Battle.received
+SEL6_PASSIVES = True  # see Battle._cd_skills
+TARGETS_20_15_12_30 = True  # see Battle._targets
+UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
+LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
+DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equal windows)
 
 
 def _stag(skill: dict) -> int:
@@ -715,11 +725,11 @@ class Battle:
         self._debuff_lost(entity, b.row, lost)
         self._count_event("buffdown", entity, buff_id, lost)
 
-    def tick(self, unit: int, team: int | None = None, pids=None, spare=None):
+    def tick(self, unit: int, team: int | None = None, pids=None, spare=None, buffs=True, cds=True):
         """One unit of time passes: buffs and cooldowns counted in it run down. spare = (entity, buff)
         pairs that were given just now and keep their full time."""
         gone, debuffs, down = [], [], []
-        for entity, have in self.buffs.items():
+        for entity, have in (self.buffs.items() if buffs else ()):
             if pids is not None and (entity[0] != "p" or entity[1] not in pids):
                 continue
             if team is not None and (entity[1] if entity[0] == "t" else self.team_of(entity[1])) != team:
@@ -755,7 +765,7 @@ class Battle:
             self._debuff_lost(entity, row, n)
         for entity, bid, n in down:
             self._count_event("buffdown", entity, bid, n)
-        for (pid, sid), c in list(self.cd.items()):
+        for (pid, sid), c in (list(self.cd.items()) if cds else ()):
             if c[0] != unit:
                 continue
             if pids is not None and pid not in pids:
@@ -805,8 +815,13 @@ class Battle:
             # every Ultimate of the player: skill texts 5505203 "the Ultimate cooldowns for players on
             # both sides decrease", 6002303 "reduces your players' Ultimate maximum cooldown"; Garena's
             # cooldowns (record_cd_info_skills) under 5702's [1, 6] -4 shortened Hoshiumi's spike and dig
-            # Ultimates by 4 too (251 + 124 casts), not only Block Ultimates
-            return [sk["ID"] for sk in own if _num(sk.get("Type")) & DRIVING]
+            # Ultimates by 4 too (251 + 124 casts), not only Block Ultimates. It also shortens the holder's
+            # other player skills (PlayerSkillCDType 1), e.g. Korai's serve 57012111 6 -> 2: fired every rally
+            # in the captures; reported cooldowns of such skills 11914 -> 12057 equal, calibrate base value
+            # 4126 -> 4182 and multiplier 5543 -> 5604 within 2 %. Internal helper skills (no PlayerSkillCDType)
+            # keep theirs (taking every skill with a cooldown was worse)
+            return [sk["ID"] for sk in own if _num(sk.get("Type")) & DRIVING
+                    or (SEL6_PASSIVES and _num(sk.get("PlayerSkillCDType")) == 1)]
         if sel in (5, 6):
             tags = set(rest) if sel == 5 else {2}
             return [sk["ID"] for sk in own if _num(sk.get("Type")) & DRIVING and _stag(sk) in tags]
@@ -1413,6 +1428,21 @@ class Battle:
             if not front:
                 return P_(on(t))
             return P_([p for p in on(t) if (p in front) == (code in (104, 204))])
+        if code == 20 and TARGETS_20_15_12_30:
+            # RandomOtherTeam6: arg (default one) random players on the other court. Before, it fell through
+            # to the owner: 5302's 53021211 put its "Enrage -10 % attack" on 5302 himself; Garena gave it to
+            # the boss players (club boss capture hfa_series1: 13, 15, 16, 17, 19)
+            pool = on(1 - team)
+            n = arg if 0 < arg <= 6 else 1
+            return P_(random.sample(pool, min(n, len(pool)))) if pool else []
+        if code == 15 and TARGETS_20_15_12_30:  # RandomOurTeam7: one random player of ours (court and libero)
+            pool = on(team)
+            return P_([random.choice(pool)]) if pool else []
+        if code == 12 and TARGETS_20_15_12_30:  # OwnEnterSkillTagMan: our players on court with a skill of tag arg
+            return P_([p for p in on(team) if any(_stag(sk) == arg for sk, _ in self.skills.get(p, []))])
+        if code == 30 and TARGETS_20_15_12_30:  # OwnPlayerBlockSkillCD: our players whose block skill cools down
+            return P_([p for p in on(team) if any(k[0] == p and _stag(SKILLS.get(k[1], {})) == 2
+                                                  for k in self.cd)])
         return [("p", owner)]
 
     def _effects(self, skill: dict, owner: int, level: int, ctx: Ctx):
@@ -1776,6 +1806,10 @@ class Battle:
         self.ever_on_court |= self.on_court
         self.behind_libero = set(behind_libero)
         self.history = []
+        if getattr(self, "_crossed", False):  # the last crossing of the rally before had no answer
+            self._crossed = False
+            if UNANSWERED_CROSSING and (LATE_CROSSING_CD or LATE_CROSSING_BUFFS):
+                self.tick(T_NET, buffs=LATE_CROSSING_BUFFS, cds=LATE_CROSSING_CD)
         for on, off in subs:
             if off in self.slot and on not in self.slot:
                 self.slot[on] = self.slot.pop(off)
@@ -1851,7 +1885,18 @@ class Battle:
 
     def ball_over(self):
         self.fire(Ctx("over"))
-        self.tick(T_NET)
+        self.tick(T_NET, buffs=not LATE_CROSSING_BUFFS, cds=not LATE_CROSSING_CD)
+        self._crossed = True
+
+    def received(self):
+        """The first touch after the ball came over the net is done. Garena counts the crossing for
+        cooldowns only now: the remaining cooldowns it reports (record_cd_info_skills, 5800 at serves and
+        spikes of all captures) match ours 3606 times this way against 1922 when counted at the crossing,
+        and block / dig ultimates are ready again a crossing earlier (57022111, 57024111, 53024111)."""
+        if getattr(self, "_crossed", False):
+            self._crossed = False
+            if LATE_CROSSING_CD or LATE_CROSSING_BUFFS:
+                self.tick(T_NET, buffs=LATE_CROSSING_BUFFS, cds=LATE_CROSSING_CD)
 
     def rally_end(self, winner: int):
         self.last_winner = winner
@@ -1896,6 +1941,80 @@ class Battle:
                     break
             out += [(pid, sid) for sid in dict.fromkeys(own)]
         return out
+
+    GATE_KEYS = {"spike": "SpikeTrigger", "block": "BlockTrigger", "catch": "CatchTrigger"}
+    WINDOW_GATES = {"spike": ("spike",), "defense": ("block", "catch")}
+
+    def _failed_key(self, skill: dict, owner: int, ctx: Ctx) -> str | None:
+        """The first trigger of skill that does not hold (its Key, as Garena names it in
+        failed_skill_infos), or None."""
+        for t in skill.get("Trigger") or []:
+            key = t.get("Key")
+            try:
+                if key in TAG_KEYS:
+                    v = self._value(key, max(_num(t.get("Value"), 0), 0), owner, ctx)
+                    ok = self._cmp(v, t.get("Cmp", "IF"), 0)
+                else:
+                    ok = self._cmp(self._value(key, _num(t.get("Args")), owner, ctx), t.get("Cmp", "IF"),
+                                   _num(t.get("Value")))
+            except KeyError:
+                ok = False
+            if not ok:
+                return key
+        return None
+
+    def window(self, team: int, kind: str, players, front=()) -> tuple[list, list]:
+        """An ultimate window as Garena sends it (skill_data.ultimate_skills / failed_skill_infos):
+        kind "spike" (own set: every player on court, the setter too, may attack) or "defense" (the
+        other side sets: front row blocks, back row digs). Every player gets his ultimates of the
+        window's gates and the generic ones (10301 / 10401, or 10501 / 10601); each is offered or listed
+        with the reason it cannot be used: CD, RemainEnergy or the first trigger that fails
+        (SelfProfile, BlockTrigger, CatchTrigger, PlayerPosition, RecentTouchBallMan ...).
+        Returns ([(player, skill)], [(player, skill, reason)])."""
+        gates = self.WINDOW_GATES[kind]
+        keys = {self.GATE_KEYS[g] for g in gates}
+        offered, failed = [], []
+        for pid in sorted(players):
+            gate = "spike" if kind == "spike" else ("block" if pid in front else "catch")
+            own = []
+            for skill, lv in self.skills.get(pid, []):
+                typ = _num(skill.get("Type"))
+                if not typ & DRIVING or typ & 16:
+                    continue
+                if not keys & {t.get("Key") for t in skill.get("Trigger") or []}:
+                    continue
+                own.append(skill)
+            generic = [SKILLS[s] for g in gates for s in self.GENERIC[g] if s in SKILLS]
+            for skill in list(dict((s["ID"], s) for s in own + generic).values()):
+                sid = skill["ID"]
+                ctx = Ctx("touch", actor=pid, formula={"spike": 5, "block": 6, "catch": 7}[gate],
+                          skill_id=sid, driving=True, gate=gate)
+                need = max(_num(skill.get("RemainEnergy")), max(_flat(skill.get("EnergyCostList")) or [0])) / 10000
+                checks = {"trigger": lambda: self._failed_key(skill, pid, ctx),
+                          "cd": lambda: "CD" if self._cooling(pid, sid, kind) else None,
+                          "energy": lambda: "RemainEnergy" if self.energy.get(pid, 0) < need else None}
+                reason = None
+                for c in WINDOW_ORDER:
+                    reason = checks[c]()
+                    if reason is not None and reason not in WINDOW_IGNORED:
+                        break
+                    reason = None
+                if reason in WINDOW_IGNORED:
+                    reason = None
+                if reason is None:
+                    offered.append((pid, sid))
+                else:
+                    failed.append((pid, sid, reason))
+        return offered, failed
+
+    def _cooling(self, pid: int, sid: int, kind: str) -> bool:
+        """Still cooling down for this window. In a defence window the other side's attack crosses the net
+        before the block / dig, and Garena counts that crossing already: a skill with one crossing left is
+        offered (captured defence windows: 127 such offers, e.g. 57022111 / 53024111 / 57012311)."""
+        c = self.cd.get((pid, sid))
+        if not c:
+            return False
+        return not (kind == "defense" and DEFENSE_CROSSING and c[0] == T_NET and c[1] <= 1)
 
     def _profile_ok(self, row, pid) -> bool:
         for t in row.get("Trigger") or []:
@@ -1945,12 +2064,13 @@ class Battle:
                 set(self.ever_on_court), set(self.behind_libero), self.last_winner, dict(self.slot),
                 list(self.points),
                 ({t: set(v) for t, v in self.front.items()}, {t: set(v) for t, v in self.was_front.items()},
-                 dict(self.spent), dict(self.healed), dict(self._paid)))
+                 dict(self.spent), dict(self.healed), dict(self._paid), getattr(self, "_crossed", False)))
 
     def restore(self, snap):
         buffs, cd, energy, morale, on, was, active, ever, behind, self.last_winner, slot, points, more = snap
         self.front, self.was_front = ({t: set(v) for t, v in x.items()} for x in more[:2])
         self.spent, self.healed, self._paid = dict(more[2]), dict(more[3]), dict(more[4])
+        self._crossed = more[5] if len(more) > 5 else False
         self.slot, self.points = dict(slot), list(points)
         self.ever_on_court, self.behind_libero = set(ever), set(behind)
         self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}

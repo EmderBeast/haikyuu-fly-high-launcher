@@ -26,6 +26,7 @@ JOB_MB = 2
 # LIBERO_REPLACE_TYPE (WS 1, OP 2, MB 3, S 4) -> player job (WS 1, MB 2, S 3, L 4, OP 5)
 LIBERO_REPLACES = {1: 1, 2: 5, 3: 2, 4: 3}
 SUBS_PER_SET = 4  # "Substitutions Left This Set: 4"
+WINDOW_LATE = 40  # frames a tap may come after its ultimate window (see LiveMatch.apply_input)
 CLASSES = {"0x0303": P.PVPMatchDataS2C, "0x0307": P.PVPHandleServeS2C,
            "0x030A": P.PVPUltimateSkillS2C, "0x030B": P.PVPMoraleSkillS2C}
 
@@ -195,7 +196,9 @@ class LiveMatch:
         self.subs_left = {HOST: SUBS_PER_SET, GUEST: SUBS_PER_SET}
         self.pending_subs: list[tuple[int, int, int]] = []  # (team, on, off) for the next rally
         self.cc = info.room_args.pvp_type == P.FIGHT_ASSOC_BOSS  # club boss rallies (engine.CC_*)
-        self.auto_skill = False  # auto play (0x030C): the server releases the user's ultimates itself
+        self.auto_skill = False  # auto play (0x030C): the client picks in the windows (see engine.window)
+        # the user's ultimate windows go to the client, in auto play too (realtime PvP: off, no inputs there)
+        self.show_windows = True
         self.power_tot: dict[int, list[float]] = {}  # player -> [attack, defence] power this match
         # rally number -> (frames as sent, hand serve result or None): the last version of every rally,
         # from which the result message's statistics are counted (matches.live_statistics)
@@ -333,6 +336,12 @@ class LiveMatch:
             # rallies: window 86, request 85): take the closest window within 4 frames
             near = [(abs(frame - f), i) for i, f in self.windows if abs(frame - f) <= 4]
             idx = min(near)[1] if near else None
+            if idx is None:
+                # a tap while the window waits comes with the frame the client is showing then, which runs on
+                # a few frames past the window (live club boss test 29.11.2026: window 127, request 137): the
+                # last window before that frame, if the next one has not started yet
+                before = [(f, i) for i, f in self.windows if f <= frame <= f + WINDOW_LATE]
+                idx = max(before)[1] if before else None
             self.input_note = f"ult request frame {frame}, windows {self.windows} -> {idx}"
             if idx is not None:
                 self.inputs.setdefault("ults", {})[idx] = [(v.player_id, v.skill_id) for v in m.values]
@@ -365,7 +374,7 @@ class LiveMatch:
             energy0 = dict(self.battle.energy) if self.battle else None
             played = engine.simulate(court, self.serve, self.stats, rng=random.Random(self.seed),
                                      battle=self.battle, inputs=self.inputs, behind_libero=behind,
-                                     auto=self.auto_skill, cc=self.cc)
+                                     auto=self.auto_skill, cc=self.cc, show_windows=self.show_windows)
             point = played.winner
             for st in played.steps:  # attack / defence power of every touch, for the score display
                 tot = self.power_tot.setdefault(st.player, [0.0, 0.0])

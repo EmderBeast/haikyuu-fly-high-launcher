@@ -215,4 +215,135 @@ async def handle_item_sale(client, pb: bytes):
     log.info(f"  ITEM SALE {item_id} x{number}: +{gain} of {currency}")
 
 
-HANDLERS = {MSG_ITEM_USE: handle_item_use, MSG_ITEM_SALE: handle_item_sale}
+# --- composing (0x0804) -----------------------------------------------------------------------------------
+# PackItemComposeC2S{conf_id, number} -> PackItemComposeS2C{error}. Had no handler (empty confirmation). From the
+# client (Bag.ItemMergeViewLogic::BuildItemData / On_MergeButtonEvent): the merge window is opened for an item
+# row with Merge set; conf_id is that row (the item made), the material is item Merge, Mergeamount of it per
+# piece (most = material count // Mergeamount), and Consumeamount of Consumeid per piece (shown as unit price,
+# e.g. 20 x 204000001 + 200 gold -> 1 x 204000002); after the reply the client shows its own success prompt
+# (1096) or the error. Assumed (no capture): material (0x0802) and price (0x0405 / 0x0802) are taken, then the
+# made items arrive without a reward pop-up, then the reply; too few material or too little to pay -> FAILED.
+MSG_ITEM_COMPOSE = 0x0804
+
+
+def _pos(v) -> int:
+    return v if isinstance(v, int) and v > 0 else 0
+
+
+async def handle_item_compose(client, pb: bytes):
+    req = P.PackItemComposeC2S.FromString(pb)
+    acc = client.account
+    row = ITEMS.get(req.conf_id) or {}
+    number = req.number
+    material, per = _pos(row.get("Merge")), _pos(row.get("Mergeamount"))
+    price_id, price = _pos(row.get("Consumeid")), _pos(row.get("Consumeamount")) * max(number, 0)
+    is_currency = bool(price_id) and acc.is_currency(price_id)
+    have_price = (acc.get_currency(price_id) if is_currency else acc.item_count(price_id)) if price_id else 0
+    have = acc.item_count(material) if material else 0
+    if number <= 0 or not material or not per or have < per * number or (price and have_price < price):
+        log.info(f"  ITEM COMPOSE {req.conf_id} x{number}: refused")
+        await client.send_packet(MSG_ITEM_COMPOSE, P.PackItemComposeS2C(error=P.FAILED).SerializeToString())
+        return
+    await client.send_packet(MSG_ITEM_CHANGE, wire.build([(1, 2, acc.set_item(material, have - per * number))]))
+    if price:
+        if is_currency:
+            await client.send_packet(0x0405, wire.build([(1, 2, acc.set_currency(price_id, have_price - price))]))
+        else:
+            await client.send_packet(MSG_ITEM_CHANGE,
+                                     wire.build([(1, 2, acc.set_item(price_id, acc.item_count(price_id) - price))]))
+    await pvp.HOOKS["grant_rewards"](client, [(req.conf_id, number)], False)
+    acc.save()
+    await client.send_packet(MSG_ITEM_COMPOSE, b"")
+    log.info(f"  ITEM COMPOSE {req.conf_id} x{number}: -{per * number} of {material}, -{price} of {price_id}")
+
+
+# --- boost cards (0x0807) ---------------------------------------------------------------------------------
+# PackUpgradeItemUseC2S{inst_id = the item, number 1, item_id, level_inst_id = the chosen card / memory}
+# -> {error}. Had no handler (empty confirmation). Items 106002001-3 ("SSR / UR / SP Player Boost Card",
+# Itemtype 108: "max out their Level, Star Level, and Training Level") and 106003001-3 (Legendary / Mythic /
+# Supreme Memory, Itemtype 109: "max out its Level"). From the client (Bag.SelectionUpgradeViewLogic::UpdateView,
+# the list it offers): a card with Itemresult[0] <= playerrare < Itemresult[1] and level < Itemresult[2] or
+# star < Itemresult[3]; a memory with Itemresult[0] <= recalling.Star < Itemresult[1] and level < Itemresult[2].
+# So the card gets level [2] (80), star [3] (6) and training step [4] (7, at most the card's last step, with
+# the training skills that come with the steps, as 0x0908); the memory gets level and max level [2] (80), EXP 0.
+# Assumed (no capture): item -1 (0x0802), the card (0x0902 UPDATE) or memory (0x3C02 update), the empty reply;
+# a card / memory the client would not offer, or no such item -> FAILED.
+MSG_UPGRADE_USE = 0x0807
+CARD_BOOST, MEMORY_BOOST = 108, 109  # item.json Itemtype
+
+
+def _boost_card(acc, inst: int, res: list):
+    card = acc.get_card(inst)
+    if card is None or len(res) < 5:
+        return None
+    f = wire.parse(card)
+    conf, level, star, train = wire.get(f, 3, 0), wire.get(f, 4, 1), wire.get(f, 6, 0), wire.get(f, 7, 0)
+    rare = (gameconfig.PLAYERS.get(conf) or {}).get("Rare") or 0
+    if not (res[0] <= rare < res[1]) or (level >= res[2] and star >= res[3]):
+        return None
+    steps = [k % 10 for k in gameconfig.TRAIN if k // 10 == conf and k % 10 <= res[4]]
+    train = max([train] + steps)
+    f = wire.set_varint(wire.set_varint(f, 4, max(level, res[2])), 6, max(star, res[3]))
+    f = [x for x in wire.set_varint(f, 7, train) if x[0] != 5]  # no leftover EXP
+    have = []
+    for num, wt, v in f:
+        if num == 8:
+            have += _packed_ints(v) if wt == 2 else [v]
+    due = [sid for sid, at in gameconfig.train_skills(conf).items()
+           if at <= train and not any(h // 100 == sid // 100 for h in have)]
+    if due:
+        f = [x for x in f if x[0] != 8] + [(8, 2, b"".join(wire.varint(x) for x in have + due))]
+        f.sort(key=lambda x: x[0])
+    return wire.build(f)
+
+
+def _packed_ints(b: bytes) -> list:
+    out, i = [], 0
+    while i < len(b):
+        v, shift = 0, 0
+        while True:
+            c = b[i]
+            i += 1
+            v |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                break
+        out.append(v)
+    return out
+
+
+async def handle_upgrade_use(client, pb: bytes):
+    import recalling
+    from accounts import card_info
+    req = P.PackUpgradeItemUseC2S.FromString(pb)
+    acc = client.account
+    item_id = acc.item_by_inst(req.inst_id) or req.item_id
+    row = ITEMS.get(item_id) or {}
+    res = [x for x in (row.get("Itemresult") or []) if isinstance(x, int)]
+    have = acc.item_count(item_id) if item_id else 0
+    card = memory = None
+    if have >= 1 and row.get("Itemtype") == CARD_BOOST:
+        card = _boost_card(acc, req.level_inst_id, res)
+    elif have >= 1 and row.get("Itemtype") == MEMORY_BOOST and len(res) >= 3:
+        memory = recalling.get(acc, req.level_inst_id)
+        if memory is None or not (res[0] <= recalling.star(memory) < res[1]) or memory.level >= res[2]:
+            memory = None
+    if card is None and memory is None:
+        log.info(f"  BOOST item {item_id} on {req.level_inst_id}: refused")
+        await client.send_packet(MSG_UPGRADE_USE, P.PackUpgradeItemUseS2C(error=P.FAILED).SerializeToString())
+        return
+    await client.send_packet(MSG_ITEM_CHANGE, wire.build([(1, 2, acc.set_item(item_id, have - 1))]))
+    if card is not None:
+        acc.put_card(card)
+        await client.send_packet(MSG_CARD_CHANGE, wire.build([(1, 2, card_info(card)), (2, 0, 1)]))  # UPDATE
+    else:
+        memory.level, memory.max_level, memory.exp = res[2], max(memory.max_level, res[2]), 0
+        acc.put_recalling(memory.SerializeToString())
+        await client.send_packet(recalling.MSG_UPDATE, recalling._update(updates=[memory]))
+    acc.save()
+    await client.send_packet(MSG_UPGRADE_USE, b"")
+    log.info(f"  BOOST item {item_id} on {req.level_inst_id}: done")
+
+
+HANDLERS = {MSG_ITEM_USE: handle_item_use, MSG_ITEM_SALE: handle_item_sale, MSG_ITEM_COMPOSE: handle_item_compose,
+            MSG_UPGRADE_USE: handle_upgrade_use}

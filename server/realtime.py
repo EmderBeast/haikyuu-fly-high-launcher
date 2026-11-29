@@ -190,6 +190,7 @@ class Room:
         self.key, self.info, self.gids = key, info, gids  # gids[0] = host side
         self.live = livematch.LiveMatch(info, matches.point_chance(info.home.power, info.away.power))
         self.live.auto_skill = True  # no user inputs in stage 1: the AI releases both teams' ultimates
+        self.live.show_windows = False
         self.rallies: list[list[bytes]] = []
         self.after: list[tuple[list, bool]] = []  # (score, over) after each rally
         self.created = time.time()

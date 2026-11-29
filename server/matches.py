@@ -848,6 +848,17 @@ def live_statistics(result, room: P.PVPRoomInfo, played: dict) -> None:
         bo.win = bo.score > sum(1 for w in wins if w == 1 - team)
 
 
+def _power_totals(played: dict) -> dict | None:
+    """player id -> (attack, defence) power of the whole match: the last power_hit_ball_data of the rallies
+    sent (each rally's end frame carries the running totals)."""
+    for n in sorted(played, reverse=True):
+        for raw in reversed(played[n][0]):
+            f = P.FrameData.FromString(raw)
+            if f.power_hit_ball_data:
+                return {p.hit_player: (p.formidable_attack, p.formidable_defend) for p in f.power_hit_ball_data}
+    return None
+
+
 def build_result(room: P.PVPRoomInfo, won: bool, stars: int, rewards: list[tuple[int, int]],
                  played: dict | None = None) -> bytes:
     res = _captured("0x0304", P.PVPResultS2C)
@@ -864,10 +875,19 @@ def build_result(room: P.PVPRoomInfo, won: bool, stars: int, rewards: list[tuple
     home = [p.info.inst_id for p in room.home.formation.players[:7] if p.info.inst_id]
     away = [p.info.inst_id for p in room.away.formation.players[:7] if p.info.inst_id]
     br.player_grade.Clear()
-    # grades (shown as "Power" on the result screen): card power with some spread, best = MVP
-    for side, team in ((br.player_grade.home, room.home), (br.player_grade.away, room.away)):
-        graded = sorted(((p.power * random.randint(60, 120), p.info.inst_id)
-                         for p in team.formation.players[:7] if p.info.inst_id), reverse=True)
+    # grades (shown as "Power" on the result screen, best = MVP): in a server-streamed match each player's
+    # summed attack + defence power of the match, the totals of the last power_hit_ball_data sent (Garena: 157
+    # of 171 grades of the captured matches exactly so; their sum is the club boss score). Scripted matches:
+    # card power with some spread
+    totals = _power_totals(played) if played else None
+    for side, team, base in ((br.player_grade.home, room.home, 0), (br.player_grade.away, room.away, 13)):
+        players = [(i, p) for i, p in enumerate(team.formation.players) if p.info.inst_id]
+        if totals is not None:
+            graded = sorted(((sum(totals.get(base + i, (0, 0))), p.info.inst_id) for i, p in players),
+                            key=lambda g: -g[0])
+        else:
+            graded = sorted(((p.power * random.randint(60, 120), p.info.inst_id) for i, p in players[:7]),
+                            reverse=True)
         for grade, inst in graded:
             side.grades.add(inst_id=inst, grade=float(grade))
         if graded:

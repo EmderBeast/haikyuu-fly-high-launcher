@@ -169,7 +169,18 @@ def _refresh(c: dict, also: list[int] = ()):
 
 def on_login(client) -> list[tuple[int, bytes]]:
     gid = int(client.gid)
-    return [(MSG_INFO, info(gid)), (MSG_VOW_INFO, vow_info(club_of(gid))), (MSG_VOW_RECORD, vow_record(gid)),
+    return [(MSG_INFO, info(gid))] + on_login_extras(gid)
+
+
+def after_join(gid: int) -> list[tuple[int, bytes]]:
+    """What the login sends about the club besides its info: without the club boss state (0x2E1B) the
+    Club Contest view of a player who joined in this session has no stage, and its Start button does
+    nothing until the next login (seen 29.11.2026)."""
+    return on_login_extras(gid)
+
+
+def on_login_extras(gid: int) -> list[tuple[int, bytes]]:
+    return [(MSG_VOW_INFO, vow_info(club_of(gid))), (MSG_VOW_RECORD, vow_record(gid)),
             (MSG_BOSS_INFO, boss_info(gid)), (MSG_BUFFET_INFO, buffet_info(gid))]
 
 
@@ -326,6 +337,8 @@ async def handle_create(client, pb: bytes):
     pvp.save()
     await _reply(client, MSG_CREATE, "AssociationCreateS2C")
     _refresh(c)
+    for mid, pb_ in after_join(gid):
+        await client.send_packet(mid, pb_)
 
 
 async def handle_apply(client, pb: bytes):
@@ -356,6 +369,8 @@ async def handle_apply(client, pb: bytes):
             pvp.save()
             await _reply(client, MSG_APPLY, "AssociationApplyS2C", is_add=True)
             await client.send_packet(MSG_INFO, info(gid, joined=True))
+            for mid, pb_ in after_join(gid):
+                await client.send_packet(mid, pb_)
             _refresh(c)
             return
         applies = c.setdefault("applies", {})
@@ -384,6 +399,8 @@ async def handle_join(client, pb: bytes):
         if req.action and not club_of(t) and not _full(c):
             _add_member(c, t)
             _push(t, MSG_INFO, info(t, joined=True))
+            for mid, pb_ in after_join(t):
+                _push(t, mid, pb_)
         else:
             c["applies"].pop(str(t), None)
     pvp.save()
@@ -919,7 +936,9 @@ def boss_score(match) -> int:
     """The own team's summed attack + defence power of the match (power_hit_ball_data, ids 0-12)."""
     live = getattr(match, "live", None)
     tot = getattr(live, "power_tot", {}) if live else {}
-    return int(sum(a + d for pid, (a, d) in tot.items() if 0 <= pid <= 12))
+    # each player's totals as the frames carry them (power_hit_ball_data, whole numbers): the score is then
+    # the sum of the result screen's grades and of the counter the client shows, as on Garena
+    return sum(int(a) + int(d) for pid, (a, d) in tot.items() if 0 <= pid <= 12)
 
 
 def boss_result(gid: int, match) -> int:

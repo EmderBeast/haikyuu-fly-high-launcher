@@ -286,7 +286,7 @@ def _cc_result(formula: int, team: int, user: int, result: int, steps: list, rol
 
 
 def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, inputs=None, user=HOST,
-             behind_libero=(), auto=False, cc=False) -> Rally:
+             behind_libero=(), auto=False, cc=False, show_windows=True) -> Rally:
     """Plays one rally. court = rallygen.Court (stance, jobs, positions); battle = skills.Battle
     (optional) runs the players' skills and buffs around every touch. inputs = the user team's
     choices for this rally: {"hand": 1..3, "ults": {window index: [(player, skill)]},
@@ -366,6 +366,7 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
                 st.skill_id = ctx.skill_id
             cd_before = battle.morale_active[team]
             battle.after_touch(ctx, st.result, pw.crit)
+            battle.received()  # a crossing counts for cooldowns after the answering touch (Battle.received)
             if battle.morale_active[team] < cd_before:
                 st.morale_cd = (team, battle.morale_active[team])
             st.casts, st.buffs = map(list, battle.flush())
@@ -388,11 +389,26 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
                   dfn: battle.options(dfn, "block", court.front(dfn))
                   + battle.options(dfn, "catch", [p for p in court.stance[dfn] if p not in court.front(dfn)])}
         for team, opts in offers.items():
-            if team == user and not auto:  # auto play: the user's team casts by itself like the AI
+            mine_ = None
+            if team == user and show_windows:
+                # the user's window as Garena sends it: every player on court (the setter too) with his
+                # ultimates of the window's gates, the ones he cannot use with their reason
+                # (skills.Battle.window; 1328 captured windows). Auto play is the client's: it shows the
+                # window, picks with PlayerInfoViewUtils.GetAutoReleaseSkill and sends it like a tap
+                # (PlayerInfoViewLogic.ShowReleasableSkills -> AutoRelease), so the window is sent then too
+                kind = "spike" if team == atk else "defense"
+                offered, failed = battle.window(team, kind, court.stance[team], court.front(team))
+                if not battle.morale_ready(team):
+                    failed.append((-1, 300, "OwnNotInMoraleActive" if battle.morale_active[team] else "Morale"))
                 idx = windows[0]
                 windows[0] += 1
-                set_step.window = (idx, "spike" if team == atk else "defense", opts)
-                picks = [o for o in inputs.get("ults", {}).get(idx, []) if o in opts]
+                set_step.window = (idx, kind, offered, failed)
+                if idx in inputs.get("ults", {}) or not auto:
+                    mine_ = [o for o in inputs.get("ults", {}).get(idx, []) if o in offered]
+            if mine_ is not None:
+                picks = mine_
+            elif team == user and not auto and not show_windows:
+                picks = []
             else:
                 real = [o for o in opts if skills.AVAILABLE and skills._num(skills.SKILLS.get(o[1], {}).get("Type")) == 6]
                 if SET_RULE and real:
@@ -508,7 +524,16 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         elif formula == DIG_SERVE:
             st = add(DIG_SERVE, serve_receiver(team), 2, attack.power, NONE)
         elif formula == SET:
-            st = add(SET, pick(team, SET, exclude=(prev.player,)), 3, None, prev.result)
+            setter = pick(team, SET, exclude=(prev.player,))
+            if team == user and battle and show_windows:
+                # Garena's attack window offers the setter too (1683 of 1691 captured windows): if the user
+                # sends him to attack, someone else sets
+                if any(p == setter for p, _ in inputs.get("ults", {}).get(windows[0], [])):
+                    others = [p for p in court.stance[team] if p not in (prev.player, setter)
+                              and court.jobs.get(p) != JOB_LIBERO]
+                    if others:
+                        setter = rng.choice(others)
+            st = add(SET, setter, 3, None, prev.result)
             window(st)
         elif formula == SPIKE:
             # the receiver is still getting up from his dig: a teammate attacks (unless the user chose him)

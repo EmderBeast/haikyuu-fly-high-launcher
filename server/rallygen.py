@@ -292,11 +292,15 @@ def _skills(f, casts, buffs):
 def _extras(fr, t: Touch, ann: int):
     """Ultimate window and morale skill state carried by touch t (frame_format.md 4.1 / 6)."""
     if t.window:
-        _, kind, opts = t.window
+        _, kind, opts = t.window[:3]
         frame = ann if kind == "spike" else t.frame  # attack window with our set call, defence at their set
         t.window_frame = frame
         for pid, sid in opts:
             fr(frame).skill_data.ultimate_skills.add(player_id=pid, skill_id=sid)
+        # the ultimates that cannot be used, with the reason the client shows on them (GetFailedReason ->
+        # battleconstant 80 / 81), in the same frame as Garena
+        for pid, sid, why in (t.window[3] if len(t.window) > 3 else ()):
+            fr(frame).skill_data.failed_skill_infos.add(player_id=pid, skill_id=sid, failed_condition=why)
     if t.morale_team is not None:
         td = fr(ann).team_data.add()
         td.team_id = t.morale_team
