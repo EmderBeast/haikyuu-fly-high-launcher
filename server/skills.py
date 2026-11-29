@@ -67,6 +67,7 @@ WINDOW_ORDER = ("energy", "cd", "trigger")  # which reason Garena names first
 LATE_CROSSING_CD = True  # see Battle.received
 SEL6_PASSIVES = True  # see Battle._cd_skills
 TARGETS_20_15_12_30 = True  # see Battle._targets
+PRETICK_ANSWER = True  # see Battle.add_buff
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
 DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equal windows)
@@ -342,6 +343,8 @@ class Battle:
             self.bond_lineup[team] = set(self.lineup[team])
             self._set_bonds(team)
         self.cd: dict[tuple[int, int], list] = {}  # (pid, skill id) -> [unit, left]
+        self._answering = False  # inside the before-skills of the touch that answers a crossing
+        self._crossed = False
         self._bond: list | None = None  # members of the bond whose skill is running
         self._wide = False  # the buff being given goes to a group (see Buff.wide)
         self.energy = {pid: ENERGY_MAX for pid in self.cards}
@@ -544,6 +547,11 @@ class Battle:
         for keeper in have.values():  # Type 13 with ModifyTarget [0, buff]: that buff lasts Args units
             if _num(keeper.row.get("Type")) == 13 and _flat(keeper.row.get("ModifyTarget")) == [0, buff_id]:
                 left = max(left or 0, self._args(keeper.row)[0] // 10000)
+        if (PRETICK_ANSWER and left is not None and left > 1 and self._answering
+                and _num(row.get("Time"), 0) == T_NET):
+            # given by the answering touch's before-skills: Garena casts them at the touch's announcement,
+            # before the ball it answers crosses the net, so that crossing already counts for them
+            left -= 1
         b = have.get(buff_id)
         had = b.stacks if b else 0
         own_clock = OWN_CLOCKS and left is not None and _num(row.get("OverlayType"), 2) == 1
@@ -1440,6 +1448,12 @@ class Battle:
             return P_([random.choice(pool)]) if pool else []
         if code == 12 and TARGETS_20_15_12_30:  # OwnEnterSkillTagMan: our players on court with a skill of tag arg
             return P_([p for p in on(team) if any(_stag(sk) == arg for sk, _ in self.skills.get(p, []))])
+        if code in (103, 203) and TARGETS_20_15_12_30:
+            # ourPos / otherPos: the player standing at rotation position arg (1 = the serving position).
+            # Garena: 5402's 54021121 / 54021122 (arg 1) went to whoever was in position 1 that rally
+            # (0 in the club boss matches, where the user serves every rally; 13, 14, 15, 16 on the other side)
+            t = team if code == 103 else 1 - team
+            return P_([p for p in on(t) if self.slot.get(p) == arg - 1])
         if code == 30 and TARGETS_20_15_12_30:  # OwnPlayerBlockSkillCD: our players whose block skill cools down
             return P_([p for p in on(team) if any(k[0] == p and _stag(SKILLS.get(k[1], {})) == 2
                                                   for k in self.cd)])
@@ -1846,9 +1860,13 @@ class Battle:
             prop = 0
         if GRANTED:
             self._granted_state(ctx)
-        self._arm(pid, formula, prop)
-        self._arm_all()
-        self.fire(ctx)
+        self._answering = bool(getattr(self, "_crossed", False))
+        try:
+            self._arm(pid, formula, prop)
+            self._arm_all()
+            self.fire(ctx)
+        finally:
+            self._answering = False
         return ctx
 
     def crit_known(self, ctx: Ctx, crit: bool):
