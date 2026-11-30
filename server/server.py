@@ -1622,22 +1622,31 @@ def player_name(client: GameClient) -> str:
 
 
 async def before_result(client: GameClient, result: bytes, room):
-    """Called right before every 0x0304 result: card missions of a won match (61001), sent as TaskChange
-    before the result as Garena does (capture: 0x0E02 directly ahead of 0x0304)."""
+    """Called right before every 0x0304 result: card missions of a won match (61001) and the cards' perfect
+    touches (80011), sent as TaskChange before the result as Garena does (capture: 0x0E02 directly ahead of 0x0304)."""
     try:
-        won = matches.P.PVPResultS2C.FromString(result).battle_result.result.winner == 1
+        res = matches.P.PVPResultS2C.FromString(result).battle_result.result
     except Exception:
         return
     m = getattr(client, "missions", None)
-    if not won or m is None:
+    if m is None:
         return
-    cards = {p.info.conf_id for p in room.home.formation.players[:7] if p.info.conf_id}  # court + libero
-    m.card_win(room.room_args.pvp_type, cards)
+    won = res.winner == 1
+    if won:
+        cards = {p.info.conf_id for p in room.home.formation.players[:7] if p.info.conf_id}  # court + libero
+        m.card_win(room.room_args.pvp_type, cards)
+    conf = {p.info.inst_id: p.info.conf_id for p in room.home.formation.players}
+    touches = {}
+    for bo in res.home.bo_statistics:
+        for st in bo.player_statistics:
+            if conf.get(st.inst_id):
+                touches.setdefault(conf[st.inst_id], []).extend((x.formula, x.result) for x in st.formula_statistics)
+    m.card_touches(touches)  # 80011 "Perfect Spikes" etc., in the same TaskChange (capture: one message)
     if m.changed_tasks:
         m.save()
         client.account.save()
         await client.send_packet(MSG_TASK_CHANGE, m.change_message())
-        log.info(f"  MISSIONS card wins {sorted(cards)}")
+        log.info(f"  MISSIONS card missions after the match (won {won})")
 
 
 async def handle_preset_result(client: GameClient, match):

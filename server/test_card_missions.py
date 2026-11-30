@@ -1,6 +1,7 @@
 """Offline test of the card missions 61001 ("Win N matches of any type" for one card, taskdepotconfig
 TaskType 20): +1 for a won match with the card in the home line-up, TaskChange (0x0E02) before the result
-(0x0304) as in the Garena capture; nothing for a loss or without the card. Temporary accounts.
+(0x0304) as in the Garena capture; nothing for a loss or without the card. The perfect-touch missions 80011
+(5104 "Perfect Spikes") replayed over the six captured results. Temporary accounts.
   python test_card_missions.py
 """
 import asyncio
@@ -102,6 +103,32 @@ async def main():
     print("preset result messages:", [hex(m) for m in ids[:4]])
     assert server.MSG_TASK_CHANGE in ids and ids.index(server.MSG_TASK_CHANGE) == ids.index(0x0304) - 1
     assert progress(acc) == 11
+
+    # 80011 perfect spikes [5104, 5, 5]: the six captured results with their rooms (match_msgs.json), from the
+    # captured progress 24; Garena: 26 after the 2nd (two spikes with result 6), unchanged after the 3rd (result
+    # 3), 27 after the 6th (result 5)
+    import gzip, json
+    from pathlib import Path as _P
+    src = _P(__file__).parent.parent / "decoded" / "match_msgs.json"
+    if src.exists():
+        spikes = 20510403
+        assert missions._cfg(spikes).get("TastConditionTow") == [CARD, 5, 5]
+        acc.tasks[spikes] = wire.build([(1, 0, spikes), (2, 0, 0), (3, 0, 24)])
+        seen, cur = [], None
+        for msg in json.loads(src.read_text(encoding="utf-8")):
+            if msg["dir"] != "S->C" or msg["msg_id"] not in ("0x0302", "0x0304"):
+                continue
+            body = bytes.fromhex(msg["hex"])
+            body = body[1:] if body[:1] == bytes(1) else body
+            body = gzip.decompress(body) if body[:2] == bytes([0x1F, 0x8B]) else body
+            if msg["msg_id"] == "0x0302":
+                info = P.PVPCreateS2C.FromString(body).info
+                cur = info if info.home.formation.players else cur
+            elif P.PVPResultS2C.FromString(body).HasField("battle_result"):
+                await server.before_result(c, body, cur)
+                seen.append(wire.get(wire.parse(acc.task(spikes)), 3, 0))
+        print("perfect spikes 5104 after each captured result:", seen)
+        assert seen == [24, 26, 26, 26, 26, 27], seen
     print("OK", TMP)
 
 

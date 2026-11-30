@@ -62,6 +62,12 @@ async def main():
     plain = peak.build_team(acc, insts, GID, "T")
     withc = peak.build_team(acc, insts, GID, "T", coach=ukai.inst_id)
     check("build_team without a coach has none", not plain.formation.HasField("coach_card"))
+    import cheers, power
+    share = cheers.stat_share(acc, [])
+    cards = sum(p.power for p in plain.formation.players[:7])
+    check("build_team power as the client: cards + cheer share + battle bonds (power.team_power)",
+          plain.power == cards + power.share_power(plain, share) + power.bond_power(plain)
+          and (plain.power > cards) == bool(share or power.bond_power(plain)), f"{cards} -> {plain.power}")
     check("build_team with the coach: the coach card",
           withc.formation.coach_card.inst_id == ukai.inst_id and len(withc.formation.coach_card.job_buffs) == 5)
     gain = withc.power - plain.power

@@ -464,9 +464,9 @@ def home_team(template: P.PVPTeamInfo, acc, gid: int, name: str, fight_type: int
     coach = team.formation.coach_card if team.formation.HasField("coach_card") else None
     for k, v in coach_values(coach).items():
         share[k] = share.get(k, 0) + v
+    import admin  # Admin Mode: per-card power changes (no-op without any); before the team power, which
+    admin.apply_power(acc, team)  # it would otherwise reset to the plain sum of the cards
     team.power = power.team_power(team, share)
-    import admin  # Admin Mode: per-card power changes (no-op without any)
-    admin.apply_power(acc, team)
     return team
 
 

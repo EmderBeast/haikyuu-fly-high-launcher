@@ -65,6 +65,7 @@ def same_as_garena(fs) -> tuple[int, int]:
 
 async def main():
     c = await login(990801)
+    start = {k: v.number for k, v in H._crops(c).items()}  # the captured account's crops
     homes = H.furnitures(c)
     n, good = same_as_garena(list(homes.values()))
     check("baseline account: machine and harvest times of every sown land", n == 12 and good == 12, f"{good}/{n}")
@@ -118,7 +119,8 @@ async def main():
     pack = P.FurniturePackItemChangeS2C.FromString(c.sent[0][1])
     popup = P.NotifyRewardsS2C.FromString(c.sent[1][1])
     check("12 x GainNum 8 = 96 of 920000104", [(i.conf_id, i.number) for i in popup.items] == [(920000104, 96)]
-          and pack.gain_items[0].conf_id == 920000104 and pack.gain_items[0].number == 96)
+          and pack.gain_items[0].conf_id == 920000104 and pack.gain_items[0].number == start.get(920000104, 0) + 96,
+          f"{pack.gain_items[0].number} = {start.get(920000104, 0)} + 96?")
     reply = P.HomeGardenLandWeedS2C.FromString(c.sent[-1][1])
     check("lands emptied, decrease kept", reply.status == H.HARVEST and len(reply.furniture) == 12
           and all(not f.land.weed_id and f.land.decrease == 7000 and not f.land.gain_times for f in reply.furniture))
@@ -192,14 +194,40 @@ async def main():
         ok &= c.sent[0][0] == H.MSG_PACK_CHANGE and c.sent[-1] == (H.MSG_ORDER, P.HomeGardenOrderFinishS2C(order_id=slot).SerializeToString())
     check("all four orders: Garena's rewards and order of messages", ok)
     crops = H._crops(c)
-    check("crops taken (920000103: 100 - 46; 920000104: 96 harvested + 100 - 8 - 16)",
-          crops[920000103].number == 54 and crops[920000104].number == 172,
+    check("crops taken (920000103: start + 100 - 46; 920000104: start + 96 harvested + 100 - 8 - 16)",
+          crops[920000103].number == start.get(920000103, 0) + 54 and crops[920000104].number == start.get(920000104, 0) + 172,
           f"{crops[920000103].number} {crops[920000104].number}")
     d4 = H.orders(c, now + 60)
     check("four finished, week counter 4", all(o.is_finish for o in d4.curr_order_list) and d4.week_order_num == 4)
     c.sent.clear()
     await H.handle_order(c, P.HomeGardenOrderFinishC2S(order_id=0).SerializeToString(), now=now + 61)
     check("an order twice: refused", P.HomeGardenOrderFinishS2C.FromString(c.sent[-1][1]).err == H.FAILED)
+
+    # weekly reward (0x231D): from 15 orders (homesteadconstant 48), gardenclassconfig 13 OrderWeeklyReward, once
+    c.sent.clear()
+    await H.handle_week_reward(c, b"", now=now + 62)
+    check("week reward with 4 of 15 orders: refused", c.sent == [(H.MSG_WEEK_REWARD, P.HomeGardenOrderWeekRewardS2C(
+        err=H.FAILED).SerializeToString())])
+    d4.week_order_num = 15
+    g["orders"] = d4.SerializeToString().hex()
+    gold = c.account.get_currency(100)
+    c.sent.clear()
+    await H.handle_week_reward(c, b"", now=now + 63)
+    popup = [P.NotifyRewardsS2C.FromString(p) for m, p in c.sent if m == 0x0404]
+    upd = [P.HomeUpdateS2C.FromString(p) for m, p in c.sent if m == H.MSG_UPDATE]
+    check("week reward: update, popup, reply; 108 x50, 117 x30, 102 x20000, 9901 x1, 100 x30000",
+          c.sent[0][0] == H.MSG_UPDATE and c.sent[-1] == (H.MSG_WEEK_REWARD, b"") and upd[0].garden_order.week_reward_received
+          and popup and [(i.conf_id, i.number) for i in popup[0].items]
+          == [(108, 50), (117, 30), (102, 20000), (9901, 1), (100, 30000)]
+          and c.account.get_currency(100) == gold + 30000, [hex(m) for m, _ in c.sent])
+    c.sent.clear()
+    await H.handle_week_reward(c, b"", now=now + 64)
+    check("week reward twice: refused", P.HomeGardenOrderWeekRewardS2C.FromString(c.sent[-1][1]).err == H.FAILED)
+    monday = H._last_change(now) + 86400 * 8
+    check("next week: counter and flag cleared", not H.orders(c, monday).week_reward_received)
+    d4.week_order_num = 4
+    g["orders"] = d4.SerializeToString().hex()  # back to this week for the checks below
+
     nxt = H.orders(c, H._last_change(now) + 86400)
     check("06:00 UTC: the preview becomes today's orders", len(nxt.curr_order_list) == 1
           and not nxt.curr_order_list[0].is_finish and nxt.curr_order_list[0].weed_list[0].conf_id == 920000107
@@ -220,8 +248,8 @@ async def main():
 
     c2 = await login(990801)
     crops = [P.FurniturePackItemChangeS2C.FromString(p) for mid, p in c2.sent if mid == H.MSG_PACK_CHANGE]
-    check("login sends this player's crops", crops and {(i.conf_id, i.number) for i in crops[-1].gain_items}
-          == {(k, v.number) for k, v in H._crops(c2).items()} and (920000104, 172) in {(i.conf_id, i.number) for i in crops[-1].gain_items})
+    check("login sends this player's changed crops (the rest come with the baseline 0x2201)", crops and {(i.conf_id, i.number) for i in crops[-1].gain_items}
+          == {(k, v.number) for k, v in H._crops(c2).items() if str(k) in H._garden(H.entry(c2))["crops"]} and (920000104, start.get(920000104, 0) + 172) in {(i.conf_id, i.number) for i in crops[-1].gain_items})
     orders_at_login = [u for mid, p_ in c2.sent if mid == H.MSG_UPDATE and p_ for u in [P.HomeUpdateS2C.FromString(p_)] if u.HasField("garden_order")]
     check("login sends this player's orders", orders_at_login and orders_at_login[-1].garden_order.week_order_num == 4)
     garden = [P.HomeUpdateS2C.FromString(p) for mid, p in c2.sent if mid == H.MSG_UPDATE and p]

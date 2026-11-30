@@ -861,6 +861,65 @@ async def handle_order(client, pb: bytes, now: float | None = None):
     log.info(f"  GARDEN order {req.order_id} delivered: {rewards}")
 
 
+# 0x231D HomeGardenOrderWeekRewardC2S{} -> HomeGardenOrderWeekRewardS2C{err}. No capture; from the client:
+# HomesteadOrderViewLogic.OnBtnWeekRewardEvent sends it only when week_order_num >= weeklyTargetCount and
+# week_reward_received is false (otherwise it shows the reward preview). weeklyTargetCount =
+# homesteadconstant 48 Parameter (15); the reward = gardenclassconfig.OrderWeeklyReward ([item, n] pairs) of
+# the first current order's OrderLevel, without orders the garden level (HomesteadOrderData.InitWeeklyRewardData).
+# The reply only checks err (OnHomesteadGardenWeekOrderFinish); the button reads week_reward_received from
+# the order data. Assumed, like an order delivery (0x231C): HomeUpdateS2C with the order data, the gains,
+# NotifyRewardsS2C, the reply; not reached or already taken -> FAILED. The flag is cleared with the weekly
+# counter (Monday 06:00 UTC, see orders()).
+MSG_WEEK_REWARD = 0x231D
+WEEK_TARGET = next((r["Parameter"] for r in pvp._cfg("homesteadconstant") if r["ID"] == 48), 15)
+
+
+def _pairs(spec) -> list[tuple[int, int]]:
+    """[[8, a, 16, n], 8, b, 16, m, ...] -> [(a, n), (b, m), ...]."""
+    flat = []
+    for v in spec or []:
+        flat.extend(v if isinstance(v, list) else [v])
+    out = []
+    for i in range(0, len(flat) - 3, 4):
+        if flat[i] == 8 and flat[i + 2] == 16:
+            out.append((flat[i + 1], flat[i + 3]))
+    return out
+
+
+def week_reward(client, data) -> list[tuple[int, int]]:
+    if len(data.curr_order_list):
+        level = data.curr_order_list[0].order_level
+    else:
+        level = _base_info(client).base_info.garden_level
+    return _pairs(CLASSES.get(level, {}).get("OrderWeeklyReward"))
+
+
+async def handle_week_reward(client, pb: bytes, now: float | None = None):
+    now = int(time.time() if now is None else now)
+    data = orders(client, now)
+    rewards = week_reward(client, data)
+    if data.week_order_num < WEEK_TARGET or data.week_reward_received or not rewards:
+        log.info(f"  GARDEN week reward refused ({data.week_order_num}/{WEEK_TARGET}, taken {data.week_reward_received})")
+        await client.send_packet(MSG_WEEK_REWARD, P.HomeGardenOrderWeekRewardS2C(err=FAILED).SerializeToString())
+        return
+    data.week_reward_received = True
+    _garden(entry(client))["orders"] = data.SerializeToString().hex()
+    pvp.save()
+    upd = P.HomeUpdateS2C()
+    upd.garden_order.CopyFrom(data)
+    await client.send_packet(MSG_UPDATE, upd.SerializeToString())
+    await pvp.HOOKS["grant_rewards"](client, rewards, False)
+    popup = P.NotifyRewardsS2C()
+    for item, n in rewards:
+        popup.items.add(conf_id=item, number=n)
+    await client.send_packet(0x0404, popup.SerializeToString())
+    coins = sum(n for item, n in rewards if item == HOME_COIN)
+    if coins:
+        await pvp.HOOKS["mission_event"](client, EARN_CURRENCY, coins, (HOME_COIN,))
+    await client.send_packet(MSG_WEEK_REWARD, b"")
+    log.info(f"  GARDEN week reward: {rewards}")
+
+
 def crops_update(client):
     """FurniturePackItemChangeS2C with this player's crop totals, for the login."""
     store = _garden(entry(client)).get("crops") or {}
@@ -1067,5 +1126,6 @@ async def handle_area_level_up(client, pb: bytes):
 HANDLERS = {MSG_REFRESH: handle_refresh, MSG_COMFORT: handle_comfort_reward, MSG_COLLECT: handle_collect,
             MSG_COLLECT_ONE: handle_collect_one,
             MSG_LAND_WEED: handle_land_weed, MSG_REPAIR: handle_repair, MSG_ORDER: handle_order,
+            MSG_WEEK_REWARD: handle_week_reward,
             MSG_AREA_UP: handle_area_level_up, MSG_LEVEL_UP: handle_home_level_up,
             MSG_EXPAND: handle_outdoor_expand, MSG_PLAN: handle_plan}

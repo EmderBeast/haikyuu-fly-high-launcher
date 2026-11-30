@@ -72,7 +72,7 @@ ARGS16 = True  # see Battle._buff_value
 ARGS4 = True  # see Battle._buff_value
 GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
 SPEC_HOME = True  # TeamSpecific too: own = home, other = away, for both sides
-BLOCK_LATE = True  # see Battle._run / _arm_all
+BLOCK_LATE = False  # see Battle._run / _arm_all; off: LATE_TP5_FORMULAS covers the block (both on counted twice: base 4908 -> 4469)
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
 DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equal windows)

@@ -168,21 +168,30 @@ def build_team(acc, insts: list[int], gid: int, name: str, icon=(0, 0), coach: i
         else:
             team.formation.players.add()
     team.power = sum(p.power for p in team.formation.players[:COURT])
-    card, coach_power = None, 0
+    card = None
     if coach:
         import coach as coaches
         card = coaches.cards(int(gid), acc).get(int(coach)) if gid else None
         if card is not None:
             team.formation.coach_card.CopyFrom(card)
             if matches.COACH_STATS:  # cards built here hold no coach share yet: old None, nothing captured
-                before = team.power
-                matches.switch_coach(team, None, set())  # adds the coach's stats to team.power
-                coach_power = team.power - before + matches.coach_force(card)
+                matches.switch_coach(team, None, set())  # the coach's stats on the players
     import bondlevels  # bonds and their levels from the cards (as Garena's rooms)
     bondlevels.set_team(team)
+    # the cheers' stats on every player and the team power as the client counts it (power.team_power: cards +
+    # weighted team shares + battle bonds + coach), as matches.home_team. These modes' saves name no cheers,
+    # so only the Attribute of every owned cheer counts (no line-up SupportAttribute, no cheer morale).
+    import cheers
+    share = cheers.stat_share(acc, [])
+    for p in team.formation.players:
+        if p.info.conf_id:
+            for a in p.attr:
+                a.extrval += share.get(a.type, 0)
+    for k, v in matches.coach_values(card).items():
+        share[k] = share.get(k, 0) + v
     import admin  # Admin Mode: per-card power changes (no-op without any)
     admin.apply_power(acc, team)
-    team.power = sum(p.power for p in team.formation.players[:COURT]) + coach_power
+    team.power = power.team_power(team, share)
     return team
 
 

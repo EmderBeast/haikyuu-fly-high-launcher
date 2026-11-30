@@ -20,6 +20,7 @@ DAILY, WEEKLY = 1, 6
 MAIN = 5  # main-line tasks, e.g. 1002000 "clear stage 10103" (Garena capture neu2811: TASK_FINISH after 1-3)
 CARD = 20  # missions of one card (taskdepotconfig TaskType 20), e.g. "Win 120 matches of any type"
 CARD_WIN = 61001  # TastConditionTow [fight type (0 = any), card conf id]
+CARD_TOUCH = 80011  # TastConditionTow [card conf id, formula, lowest result], e.g. [5104, 5, 5] "Perfect Spikes"
 RESET_HOUR = 6  # "Resets Daily at 6:00 AM"
 DAILY_POINTS, WEEKLY_POINTS = 107, 114
 # Achievement gallery: the points of each achievement group are a currency of their own
@@ -159,6 +160,28 @@ class Missions:
             if cond[0] not in (0, fight_type) or cond[1] not in cards:
                 continue
             progress = wire.get(wire.parse(self.acc.task(tid)), 3, 0) + 1
+            target = cfg.get("Value") or 1
+            self._set(tid, TASK_FINISH if progress >= target else 0, min(progress, target))
+
+    def card_touches(self, touches: dict[int, list[tuple[int, int]]]):
+        """Touches of a match (card conf id -> [(formula, result)] from the result's formula_statistics): +1 on
+        every open 80011 card mission [card, formula, lowest result] per touch of that card with that formula and
+        at least that result. Garena capture (decoded_tshark.json with match_msgs.json, account baseline 24):
+        task 20510403 [5104, 5, 5] rose by 2 after a win with two spikes of 5104 with result 6, did not change
+        after a win with one spike with result 3, and rose by 1 after a win with one spike with result 5; 2711's
+        [2711, 5, 5] stayed without spikes. Assumed: lost matches count too ("Perform 120 Perfect Spikes during
+        matches"; the captured loss had no spike of 5104)."""
+        if not touches:
+            return
+        for tid in self._tasks_of(CARD):
+            cfg = _cfg(tid)
+            cond = cfg.get("TastConditionTow") or []
+            if cfg.get("TaskSubTargetType") != CARD_TOUCH or self.acc.task_state(tid) != 0 or len(cond) < 3:
+                continue
+            n = sum(1 for f, r in touches.get(cond[0], ()) if f == cond[1] and r >= cond[2])
+            if not n:
+                continue
+            progress = wire.get(wire.parse(self.acc.task(tid)), 3, 0) + n
             target = cfg.get("Value") or 1
             self._set(tid, TASK_FINISH if progress >= target else 0, min(progress, target))
 
