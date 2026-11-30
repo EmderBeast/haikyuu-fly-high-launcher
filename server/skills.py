@@ -70,6 +70,8 @@ TARGETS_20_15_12_30 = True  # see Battle._targets
 PRETICK_ANSWER = True  # see Battle.add_buff
 ARGS16 = True  # see Battle._buff_value
 ARGS4 = True  # see Battle._buff_value
+GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
+SPEC_HOME = True  # TeamSpecific too: own = home, other = away, for both sides
 BLOCK_LATE = True  # see Battle._run / _arm_all
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
@@ -1096,11 +1098,16 @@ class Battle:
             return (ctx.event in ("touch", "after", "crit") and ctx.formula == 6 and ctx.actor is not None
                     and self.team_of(ctx.actor) == team)
         if key == "TeamSpecific":  # Lineup Specialty of our team (arg 1: of the opponents)
+            if GROUP_HOME and SPEC_HOME:
+                return self.genre[GUEST if arg == 1 else HOST]
             return self.genre[1 - team if arg == 1 else team]
         if key == "TeamSpecificGroup":
             # skill text of 5701's ultimate: "when your Lineup Specialty is Power ATK or Receive" is
             # group 1 (57015111), "Block or Quick ATK" group 0
-            return {0: 1, 3: 1, 1: 0, 2: 0}.get(self.genre[team], -1)
+            # Garena reads it with the user's (home) team's specialty for both sides: Korai on the other side
+            # cast the group that matched the home team's specialty in all 30 captured matches where his own
+            # did not (and both agreed in the rest)
+            return {0: 1, 3: 1, 1: 0, 2: 0}.get(self.genre[HOST if GROUP_HOME else team], -1)
         if key == "BallOverNet":
             return ctx.event == "over"
         if key == "ComeOnPlayer":
