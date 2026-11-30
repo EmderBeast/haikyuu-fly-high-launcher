@@ -68,6 +68,8 @@ LATE_CROSSING_CD = True  # see Battle.received
 SEL6_PASSIVES = True  # see Battle._cd_skills
 TARGETS_20_15_12_30 = True  # see Battle._targets
 PRETICK_ANSWER = True  # see Battle.add_buff
+ARGS16 = True  # see Battle._buff_value
+ARGS4 = True  # see Battle._buff_value
 BLOCK_LATE = True  # see Battle._run / _arm_all
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
@@ -345,6 +347,7 @@ class Battle:
             self._set_bonds(team)
         self.cd: dict[tuple[int, int], list] = {}  # (pid, skill id) -> [unit, left]
         self._answering = False  # inside the before-skills of the touch that answers a crossing
+        self.hand_hint = 0  # replays: the hand serve result read from the capture (calibrate.py)
         self._late: set = set()  # (entity, buff) given with a block that do not count for it yet
         self._late_on = False
         self._block_now = False
@@ -931,6 +934,37 @@ class Battle:
             finally:
                 self._copying = False
             return min(v, args[3]) if args[3] > 0 else v
+        if at == 4 and len(args) == 2 and ARGS4 and _num(b.row.get("Type")) == 6:
+            # power multiplier [n, value]: n times value. Club boss captures: the boss blockers' 15063111 [4, 50]
+            # and 15073111 [4, 100] together make Garena's block multiplier 0.06 higher than without them, at
+            # every one of the boss's blocks (it fell through to args[0] = 4, i.e. +0.0004)
+            return args[0] * args[1]
+        if at == 18 and len(args) >= 4 and ARGS16:
+            # the owner's property args[0] above args[1], times args[2] / 10000, capped at args[3]: 5502's
+            # 55025421 [9, 10000, 10000, 8000] = his attack crit rate over 100 % as defence crit rate, up to
+            # +80 % (Garena's property_data: crit rate 1.28 -> +0.28, 1.525 -> +0.525)
+            if self._copying:
+                return 0.0
+            self._copying = True
+            try:
+                v = self.attr(owner, args[0]) * (10000 if args[0] >= 7 else 1)
+            finally:
+                self._copying = False
+            v = max(v - args[1], 0) * args[2] / 10000
+            return min(v, args[3]) if args[3] > 0 else v
+        if at == 16 and len(args) >= 3 and ARGS16:
+            # table by the stacks of another buff on the owner: [buff, stacks1, value1, stacks2, value2, ...],
+            # the value of the highest listed stack count reached (5501's 55013132: [55013131, 1, 4000, 2, 7000,
+            # 3, 9000, 4, 10000] = +40 % ... +100 % attack crit rate). It fell through to args[0], the buff id:
+            # 5502's crit rate became 5502, so his "crit rate over 100 %" skills (55021121) always ran
+            # the counted buff may sit on the holder, on the one who gave this buff or on the team
+            n = max(self.stacks(("p", owner), args[0]), self.stacks(("p", b.caster), args[0]),
+                    self.stacks(("t", self.team_of(owner)), args[0]))
+            best = 0
+            for i in range(1, len(args) - 1, 2):
+                if n >= args[i]:
+                    best = args[i + 1]
+            return best
         if at == 13 and len(args) >= 3:  # share of the caster's current property, capped
             # Garena uses the caster's buffed value (captures: Oikawa SF 55015426 gave teammates the
             # full +1.0 Strength cap); buffs that copy stats are left out of it to avoid loops
@@ -1213,7 +1247,7 @@ class Battle:
                 hist = hist[:-1]
             return self.cards[hist[-1][4]].conf_id if hist else 0
         if key == "HandServeControlResult":
-            return ctx.hand
+            return ctx.hand or self.hand_hint
         if key in ("HaveSkillTag", "HaveUniqueSkillTag"):
             if key == "HaveSkillTag" and arg == 3 and QUICK_COUNTS_AS_RECEIVE and self._tagged(owner, 1, False):
                 # "has receive skills": Garena also took players with a Quick Attack skill (tag 1) and
