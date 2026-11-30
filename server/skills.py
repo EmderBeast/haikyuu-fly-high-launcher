@@ -68,6 +68,7 @@ LATE_CROSSING_CD = True  # see Battle.received
 SEL6_PASSIVES = True  # see Battle._cd_skills
 TARGETS_20_15_12_30 = True  # see Battle._targets
 PRETICK_ANSWER = True  # see Battle.add_buff
+BLOCK_LATE = True  # see Battle._run / _arm_all
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
 DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equal windows)
@@ -344,6 +345,9 @@ class Battle:
             self._set_bonds(team)
         self.cd: dict[tuple[int, int], list] = {}  # (pid, skill id) -> [unit, left]
         self._answering = False  # inside the before-skills of the touch that answers a crossing
+        self._late: set = set()  # (entity, buff) given with a block that do not count for it yet
+        self._late_on = False
+        self._block_now = False
         self._crossed = False
         self._bond: list | None = None  # members of the bond whose skill is running
         self._wide = False  # the buff being given goes to a group (see Buff.wide)
@@ -531,6 +535,8 @@ class Battle:
         row = BUFFS.get(buff_id)
         if not row:
             return
+        if self._late_on and not self.stacks(entity, buff_id):
+            self._late.add((entity, buff_id))
         if (_num(row.get("Type")) == 2 and _flat(row.get("ModifyTarget")) == [STAMINA]
                 and self._stamina_form(row)):
             # stamina buffs act once and stay (no RevertAddition): +/- Args / 10000
@@ -952,6 +958,8 @@ class Battle:
         if not raw:
             for b in self._active(pid):
                 if _num(b.row.get("Type")) != 2:
+                    continue
+                if self._late and (("p", pid), b.id) in self._late:
                     continue
                 targets = _flat(b.row.get("ModifyTarget"))
                 hit = prop in targets or (prop < 7 and 200 + prop in targets)
@@ -1569,7 +1577,17 @@ class Battle:
         for before in _flat(skill.get("BeforeSkill")):
             if before in SKILLS and self._chain_ok(SKILLS[before], owner, ctx):
                 self._run(SKILLS[before], owner, level, ctx, check=False)
+        keys_ = {t.get("Key") for t in skill.get("Trigger") or []}
+        late = (BLOCK_LATE and ctx.event == "touch" and ctx.formula == 6 and "Link" in keys_
+                and keys_ & {"ParticipateMultipleBlock", "TeamParticipateMultipleBlock"})
+        if late:
+            # the buffs of a "joins the block (Link 5)" skill come with the block but count only from the next
+            # touch: Garena's block power is the Block value without them (memory 225203121's 225203125: the
+            # difference at 183 of 5702's and 117 of 5302's blocks), while 57025411 / 57025412 (no Link) count
+            was, self._late_on = self._late_on, True
         self._effects(skill, owner, level, ctx)
+        if late:
+            self._late_on = was
         for after in _flat(skill.get("AfterSkill")):
             if after in SKILLS and self._chain_ok(SKILLS[after], owner, ctx):
                 self._run(SKILLS[after], owner, level, ctx, check=False)
@@ -1805,8 +1823,15 @@ class Battle:
                 if not inner or _num(inner.get("Type")) in (6, 19, 3):
                     continue
                 self.remove_buff(entity, b.id)
+                late = BLOCK_LATE and self._block_now
+                if late:
+                    # armed buffs that turn into their inner buff at a block's announcement do not count for that
+                    # block (57011123 / 57011133: the difference at 56 of 5702's and 27 of 5302's blocks)
+                    was, self._late_on = self._late_on, True
                 self.add_buff(entity, self._inner_id(args[0], b.level), max(args[1] if len(args) > 1 else 1, 1),
                               b.caster, b.level)
+                if late:
+                    self._late_on = was
 
     # ------------------------------------------------ events from the engine
     def rally_start(self, on_court: set[int], behind_libero: set[int] = frozenset(), front=None,
@@ -1858,6 +1883,8 @@ class Battle:
         prop = FORMULA_PROP.get(formula, -1)
         if formula == 5 and self.attr(pid, 0) > self.attr(pid, 1):
             prop = 0
+        self._late = set()
+        self._block_now = formula == 6
         if GRANTED:
             self._granted_state(ctx)
         self._answering = bool(getattr(self, "_crossed", False))
@@ -1882,6 +1909,8 @@ class Battle:
             ctx.event = event
 
     def after_touch(self, ctx: Ctx, result: int, crit: bool):
+        self._late = set()
+        self._block_now = False
         ctx.event, ctx.result, ctx.crit = "after", result, crit
         team = self.team_of(ctx.actor)
         self.history.append((team, ctx.link, ctx.formula, result, ctx.actor, crit))
