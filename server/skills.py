@@ -104,6 +104,10 @@ FRESH_AT_END = True
 SNAPSHOT = True  # ArgsType 10 values are fixed when the buff is given
 TEAM_BUFF_EVENT = True
 EARLY_TP5 = True
+# TimePoint 5 skills at a receive (2), block (6) or dig (7) come after the touch's power: in Garena's
+# property_data the block value of power_des is the stat right after the TimePoint 3 buffs of the block
+# frame, before the TimePoint 5 ones of the same frame (57011123 0 of 810 blocks, 44 of 44 spikes).
+LATE_TP5_FORMULAS = {2, 6, 7}  # see _event_at
 CRIT_EVENT = True
 RESULT_KEYS = {"TouchBallEvaluate", "IsFormulaCrit", "IsCurrentFormulaCrit", "OwnFRWithStep", "OtherFRWithStep",
                "OtherFormulaResult", "OwnFormulaResultAfterPower", "OwnFormulaResultByLink",
@@ -1655,6 +1659,16 @@ class Battle:
         return True
 
     @staticmethod
+    def _event_at(skill: dict, ctx: Ctx) -> str:
+        """event_of for this touch: TimePoint 5 skills that would come before the touch come after it
+        when the touch is one of LATE_TP5_FORMULAS."""
+        ev = Battle.event_of(skill)
+        if (ev == "touch" and ctx.formula in LATE_TP5_FORMULAS and _num(skill.get("TimePoint")) == 5
+                and ctx.event in ("touch", "after")):
+            return "after"
+        return ev
+
+    @staticmethod
     def event_of(skill: dict) -> str:
         """Which engine event a passive skill is checked on: its event-type trigger key decides,
         else touch-related keys with the TimePoint (before/after the touch), else rally start."""
@@ -1698,7 +1712,7 @@ class Battle:
     def _touch_event(skill: dict, keys: set) -> str:
         """Before or after the touch. TimePoint 5 skills come with the announcement of the touch in the
         captures (57011121: the toucher's own touch already has the bonus) unless they ask for the
-        outcome of the touch."""
+        outcome of the touch. At a receive, block or dig they come after it (see LATE_TP5_FORMULAS)."""
         tp = _num(skill.get("TimePoint"))
         if tp == 6 and "IsCurrentFormulaCrit" in keys and CRIT_EVENT:
             return "crit"  # "when performing Critical plays": the critical touch itself has the bonus
@@ -1717,12 +1731,12 @@ class Battle:
                 stype = _num(skill.get("Type"))
                 if stype & DRIVING or (not skill.get("Trigger") and skill["ID"] in CHAINED):
                     continue
-                if self.event_of(skill) != ctx.event or (only and not only(skill)):
+                if self._event_at(skill, ctx) != ctx.event or (only and not only(skill)):
                     continue
                 rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, None))
             if GRANTED:
                 for skill, lv, armed in self._granted(pid):
-                    if self.event_of(skill) == ctx.event:
+                    if self._event_at(skill, ctx) == ctx.event:
                         rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, armed))
         if TP_ORDER:  # the game checks one TimePoint after the other (2 before 3): a marker that a
             # TimePoint 3 skill puts on at this touch is not used up by a TimePoint 2 skill of the same

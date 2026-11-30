@@ -294,6 +294,13 @@ class Account:
         self.lotteries[lottery_id] = wire.build(sorted(f, key=lambda x: x[0]))
         return self.lotteries[lottery_id]
 
+    def set_wish(self, lottery_id: int, conf_id: int) -> bytes:
+        """LotteryUnit.wish (11, one player) of a banner; returns the updated unit."""
+        unit = self.lotteries.get(lottery_id) or self.b.lotteries.get(lottery_id) or wire.build([(1, 0, lottery_id)])
+        f = [x for x in wire.parse(unit) if x[0] != 11] + [(11, 0, conf_id)]
+        self.lotteries[lottery_id] = wire.build(sorted(f, key=lambda x: x[0]))
+        return self.lotteries[lottery_id]
+
     def draw_cards(self, lottery_id: int, count: int) -> list[int]:
         """Card conf_ids for `count` pulls: real banner rates/pools when the config is available."""
         if not (gameconfig.AVAILABLE and lottery_id in gameconfig.LOTTERIES):

@@ -564,6 +564,31 @@ async def handle_lottery_wish(client: GameClient, pb_data: bytes):
     await client.send_packet(MSG_LOTTERY_WISH, b"")
 
 
+MSG_LOTTERY_WISH_ONE = 0x0F0D
+
+
+async def handle_lottery_wish_one(client: GameClient, pb_data: bytes):
+    """0x0F0D LotteryWishC2S{1=id 2=conf_id}: the one player wished for on a wish banner (LotteryType 11).
+    Client: GachaWishPlayerViewLogic.OnListPlayersEvent sends a player of cardlotteryconfig.WishList that is not
+    the current LotteryUnit.wish; the reply closes the window only when err is 0 (OnLotteryWish), and the banner
+    shows the player from LotteryUnit.wish (UpdateWishRecruit). Garena's login data has field 11 on all seven
+    wish banners 993-999, always one of their WishList players. Built like the wish list (0x0F0E): 0x0F05 with
+    the banner's unit, then the empty reply. Assumed: a player outside WishList or an unknown banner is refused
+    with error 1. Not built: what the wish changes in the draws (no capture)."""
+    req = wire.parse(pb_data)
+    lottery_id, conf_id = wire.get(req, 1, 0), wire.get(req, 2, 0)
+    wishes = (gameconfig.LOTTERIES.get(lottery_id) or {}).get("WishList") if gameconfig.AVAILABLE else None
+    if not wishes or conf_id not in wishes:
+        log.info(f"  WISH lottery={lottery_id} {conf_id} refused (WishList {wishes})")
+        await client.send_packet(MSG_LOTTERY_WISH_ONE, wire.build([(1, 0, 1)]))
+        return
+    unit = client.account.set_wish(lottery_id, conf_id)
+    client.account.save()
+    log.info(f"  WISH lottery={lottery_id} {conf_id}")
+    await client.send_packet(MSG_LOTTERY_UPDATE, wire.build([(1, 2, unit)]))
+    await client.send_packet(MSG_LOTTERY_WISH_ONE, b"")
+
+
 async def handle_lottery_do(client: GameClient, pb_data: bytes):
     """0x0F02 LotteryDoC2S (1=id, 2=count) -> new cards, cost, LotteryDoS2C."""
     req = wire.parse(pb_data)
@@ -1959,6 +1984,7 @@ MESSAGE_HANDLERS = {
     MSG_FAVOR_STAND: handle_favor_stand,
     0x0E05: handle_task_one_key,
     MSG_LOTTERY_WISH: handle_lottery_wish,
+    MSG_LOTTERY_WISH_ONE: handle_lottery_wish_one,
     0x0E07: handle_extract_physical,
     0x0E0A: handle_task_yc_receive,
     0x3703: handle_share_assist_set,
