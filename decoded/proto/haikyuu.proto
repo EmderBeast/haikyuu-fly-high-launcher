@@ -5862,6 +5862,7 @@ message PVPRoomArgs {
   repeated int32 pvp_args = 3;
   bool run_to_match_end = 4;
   bool test_power = 5;  // field number unconfirmed
+  int64 fid = 5;  // added 30.11.2026 from Config.dll
 }
 
 message PVPRoomInfo {
@@ -11370,6 +11371,12 @@ enum ACT {
   INNER_RUNNINGGAME_RESULT = 221;
   INNER_RUNNINGGAME_SYNC_INFO = 222;
   INNER_RUNNINGGAME_PROP_HIT = 223;
+  PLAYERCARD_RESONANCE_REPLACEMENT = 14;  // added 30.11.2026
+  TEAM_SEE_FRIEND = 9;  // added 30.11.2026
+  LOCALACTIVITY_RETURN_V2_INFO = 19;  // added 30.11.2026
+  LOCALACTIVITY_RETURN_V2_GIFT = 20;  // added 30.11.2026
+  LOCALACTIVITY_RETURN_V2_SIGN_REWARD = 21;  // added 30.11.2026
+  LOCALACTIVITY_RETURN_V2_POINT_REWARD = 22;  // added 30.11.2026
 }
 
 enum ACTIVE_REWARD_STATE {
@@ -11914,6 +11921,14 @@ enum ERROR {
   DISPATCHMAXTIME_NOTE = 100074;
   DISPATCHNOPLAYER_NOTE = 100075;
   DISPATCHOTHERPLAYER_NOTE = 100076;
+  RESONANCE_REPLACEMENT_NOT_OPEN = 1122;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_CARD_INVALID = 1123;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_RARE_MISMATCH = 1124;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_TRAIN_NOT_MAX = 1125;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_PLAYER_NOT_ALLOWED = 1126;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_COST_NOT_CONFIGURED = 1127;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_LEVEL_SAME = 1128;  // added 30.11.2026
+  RESONANCE_REPLACEMENT_SKILL_INCOMPATIBLE = 1129;  // added 30.11.2026
 }
 
 enum ESkillModifyType {
@@ -11969,6 +11984,7 @@ enum FIGHT_TYPE {
   FIGHT_FIGHTFREEDOM = 18;
   FIGHT_HIGH_SCHOOL_TRIALS = 19;
   FIGHT_ACEDUELA = 20;
+  FIGHT_CHALLENGE_FRIEND = 21;  // added 30.11.2026
 }
 
 enum FRIEND_BLACK_HANDLE_TYPE {
@@ -12633,3 +12649,68 @@ enum WALLPAPAERSET_TYPE {
   IMM = 2;
 }
 
+message GamerReturnV2Info {  // added 30.11.2026 from Config.dll
+  bool is_returning = 1;
+  int64 start_time = 2;
+  int64 end_time = 3;
+  int32 phase_id = 4;
+  bool got_phase_gift = 6;
+  uint32 sign_free_received = 7;
+  uint32 sign_pay_received = 8;
+  int32 practice_used = 9;
+  int64 practice_day_reset = 10;
+  repeated int32 point_rewards_got = 11;
+}
+
+message LocalActivityReturnV2GiftC2S {  // added 30.11.2026 from Config.dll
+}
+
+message LocalActivityReturnV2GiftS2C {  // added 30.11.2026 from Config.dll
+  ERROR err = 1;
+}
+
+message LocalActivityReturnV2InfoS2C {  // added 30.11.2026 from Config.dll
+  GamerReturnV2Info return_info = 1;
+}
+
+message LocalActivityReturnV2PointRewardC2S {  // added 30.11.2026 from Config.dll
+  int32 reward_id = 1;
+}
+
+message LocalActivityReturnV2PointRewardS2C {  // added 30.11.2026 from Config.dll
+  ERROR err = 1;
+}
+
+message LocalActivityReturnV2SignRewardC2S {  // added 30.11.2026 from Config.dll
+  repeated int32 sign_ids = 1;
+}
+
+message LocalActivityReturnV2SignRewardS2C {  // added 30.11.2026 from Config.dll
+  ERROR err = 1;
+}
+
+message PlayerCardResonanceReplacementC2S {  // added 30.11.2026 from Config.dll
+  int64 first_inst_id = 1;
+  int64 second_inst_id = 2;
+}
+
+message PlayerCardResonanceReplacementS2C {  // added 30.11.2026 from Config.dll
+  ERROR error = 1;
+}
+
+message RecordResonanceReplacement {  // added 30.11.2026 from Config.dll
+  RecordCommonInfo common = 1;
+  int32 player_id1 = 2;
+  int32 player_id2 = 3;
+  int32 player_resonance_lv1 = 4;
+  int32 player_resonance_lv2 = 5;
+}
+
+message TeamSeeFriendC2S {  // added 30.11.2026 from Config.dll
+  int64 see_gid = 1;
+}
+
+message TeamSeeFriendS2C {  // added 30.11.2026 from Config.dll
+  repeated PVPTeam teams = 1;
+  ERROR err = 2;
+}

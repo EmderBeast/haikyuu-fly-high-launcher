@@ -474,6 +474,12 @@
   "s2c_type": "Protol.PlayerCardAutoResolveS2C"
  },
  {
+  "msg_id": "0x090E",
+  "name": "PlayerCardResonanceReplacement",
+  "c2s_type": "Protol.PlayerCardResonanceReplacementC2S",
+  "s2c_type": "Protol.PlayerCardResonanceReplacementS2C"
+ },
+ {
   "msg_id": "0x0A01",
   "name": "StoryInfo",
   "c2s_type": null,
@@ -538,6 +544,12 @@
   "name": "TeamSeeOther",
   "c2s_type": "Protol.TeamSeeOtherC2S",
   "s2c_type": "Protol.TeamSeeOtherS2C"
+ },
+ {
+  "msg_id": "0x0B09",
+  "name": "TeamSeeFriend",
+  "c2s_type": "Protol.TeamSeeFriendC2S",
+  "s2c_type": "Protol.TeamSeeFriendS2C"
  },
  {
   "msg_id": "0x0C01",
@@ -1840,6 +1852,30 @@
   "name": "LocalActivityAceStageRank",
   "c2s_type": "Protol.LocalActivityAceStageRankC2S",
   "s2c_type": "Protol.LocalActivityAceStageRankS2C"
+ },
+ {
+  "msg_id": "0x2813",
+  "name": "LocalActivityReturnV2Info",
+  "c2s_type": null,
+  "s2c_type": "Protol.LocalActivityReturnV2InfoS2C"
+ },
+ {
+  "msg_id": "0x2814",
+  "name": "LocalActivityReturnV2Gift",
+  "c2s_type": "Protol.LocalActivityReturnV2GiftC2S",
+  "s2c_type": "Protol.LocalActivityReturnV2GiftS2C"
+ },
+ {
+  "msg_id": "0x2815",
+  "name": "LocalActivityReturnV2SignReward",
+  "c2s_type": "Protol.LocalActivityReturnV2SignRewardC2S",
+  "s2c_type": "Protol.LocalActivityReturnV2SignRewardS2C"
+ },
+ {
+  "msg_id": "0x2816",
+  "name": "LocalActivityReturnV2PointReward",
+  "c2s_type": "Protol.LocalActivityReturnV2PointRewardC2S",
+  "s2c_type": "Protol.LocalActivityReturnV2PointRewardS2C"
  },
  {
   "msg_id": "0x2901",
