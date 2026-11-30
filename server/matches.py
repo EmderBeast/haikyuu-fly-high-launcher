@@ -165,6 +165,35 @@ def card_power(attrs: list) -> int:
     return sum(a.val + a.extrval for a in attrs if a.type in (s[0] for s in STATS)) // SCALE
 
 
+def suit_skills(specialties) -> list:
+    """The potential set skills of a card (specialtysuitconf SkillB, with its follow-up skills) for every set
+    with at least NumB equipped potentials, as Garena puts them first in skill_extras (target 1, level 0):
+    1857 of 1857 captured cards. They were missing in the rooms we build, so no set skill ran (e.g. 5501's
+    3010321 +0.15 set multiplier, 5702's 3050921 / 3050922)."""
+    t = _stat_tables()
+    suits = {}
+    for s in specialties:
+        cfg = t["spec"].get(s.conf_id)
+        if cfg:
+            suits[cfg["SuitID"]] = suits.get(cfg["SuitID"], 0) + 1
+    out = []
+    for suit, n in suits.items():
+        row = t["suit"].get(suit, {})
+        if row.get("SkillB") and n >= _num(row.get("NumB"), 99):
+            sids = row["SkillB"] if isinstance(row["SkillB"], list) else [row["SkillB"]]
+            out += [P.SkillTarget(skill_id=sid, target=1) for sid in sids]
+    return out
+
+
+def _resonance_extras(card: P.PlayerCard) -> list:
+    out = []
+    for row in gameconfig.resonance_rows(card.conf_id):
+        if _num(row.get("TotalLevel"), 99) <= card.skill_resonance_unlock_level:
+            add = row.get("AddSkill") or []
+            out += [P.SkillTarget(skill_id=s, target=1) for s in (add if isinstance(add, list) else [add])]
+    return out
+
+
 def _extras(card: P.PlayerCard, recalling: bytes | None) -> list:
     """skill_extras like the Garena server sends them for a card with a memory: the unlocked resonance
     skills (level 0) and the memory's skills (recallingskill.SkillGroup) at the memory's stage."""
@@ -314,9 +343,12 @@ def card_entry(card: P.PlayerCard, stage: dict | None = None, recalling: bytes |
         a.extrval = extra.get(a.type, 0)
     entry = P.PlayerCardInfo(info=card, attr=attrs)
     entry.specialtys_entity.extend(specs)
+    sets = suit_skills(specs)
     if rec is not None:  # equipped memory: its entity and skills (plus resonance skills, as the client expects)
         entry.recalling_entity.CopyFrom(rec)
-        entry.skill_extras.extend(_extras(card, recalling))
+        entry.skill_extras.extend(sets + _extras(card, recalling))
+    elif sets:  # potential set skills: Garena lists them with the resonance skills (the engine then takes both)
+        entry.skill_extras.extend(sets + _resonance_extras(card))
     entry.power = power.card_power(entry)
     return entry
 
