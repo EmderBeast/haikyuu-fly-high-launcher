@@ -36,7 +36,7 @@ def bt(self, pid, formula, link, sid):
         if g:
             ours = self.attr(pid, PROP)
             res.append((ours / g, ours, g, formula, cur["name"], cur["rally"], hf))
-            if abs(ours / g - 1) > 0.005 and len(SHOW) < 3:
+            if abs(ours / g - 1) > 0.005 and len(SHOW) < 3 and cur["rally"] >= int(os.environ.get("MINRALLY", "0")):
                 SHOW.append(1)
                 print("MISMATCH", cur["name"], "rally", cur["rally"], "hit", hf, "ours", round(ours), "garena", round(g))
                 print("   garena steps", seqg[-25:])
