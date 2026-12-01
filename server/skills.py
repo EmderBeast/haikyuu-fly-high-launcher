@@ -75,6 +75,8 @@ PRETICK_ANSWER = True  # see Battle.add_buff
 ARGS16 = True  # see Battle._buff_value
 PRE_CRIT = True  # GetPreCrit triggers (see Battle.event_of)
 SELF_RATIO = True  # ArgsType 3 on its own property: of the buffed value (see Battle._buff_value)
+ARGS9_POWER_SNAP = True  # ArgsType 9 power buffs: stacks counted when given (see _buff_value)
+BUFFCOUNT_TP2 = True  # see Battle.event_of
 RATIO_PER_TOUCH = True  # ...worked out once per touch, as Garena gives it again after every touch
 ARGS4 = True  # see Battle._buff_value
 GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
@@ -267,6 +269,11 @@ class Buff:
     snap: int | None = None  # ArgsType 10: stacks of the counted buff when this buff was given
     wide: bool = False  # given to a group (team, row, ...), not just to the caster himself
     fixed: float | None = None  # TA buffs: the value of one stack, worked out when the buff was given
+
+
+def _own_touch_only(skill: dict) -> bool:
+    keys = {t.get("Key") for t in skill.get("Trigger") or []}
+    return bool(keys) and keys <= {"TeamBuffNumber", "BuffNumber"} and _num(skill.get("TimePoint")) == 2
 
 
 @dataclass
@@ -601,7 +608,8 @@ class Battle:
             # club boss capture: Korai's Basic Stats +998 = 27 per point x the 50 stamina he lost)
             b.fixed = None
             b.fixed = self._buff_value(b, entity[1] if entity[0] == "p" else min(self.members(entity[1])))
-        if _num(row.get("ArgsType")) == 10:
+        if _num(row.get("ArgsType")) == 10 or (ARGS9_POWER_SNAP and _num(row.get("ArgsType")) == 9
+                                                and _num(row.get("Type")) == 6):
             a = self._args(row)
             who = entity[1] if entity[0] == "p" else None
             team_ = self.team_of(who) if who is not None else entity[1]
@@ -943,6 +951,10 @@ class Battle:
         if at == 9 and len(args) >= 2:  # per stack of a buff the owner has right now, up to args[2]
             # (57013152: Awareness and Reflex +20 % per [Well-Rounded], at most 300 %)
             n = self.stacks(("p", owner), args[0]) or self.stacks(("t", self.team_of(owner)), args[0])
+            if ARGS9_POWER_SNAP and b.snap is not None and _num(b.row.get("Type")) == 6:
+                # a power buff counts the stacks it was given with (2513's 25135222 "+4 % per [Receive the
+                # Next]" is given just before the same skill uses up 2 of them: Garena's dig counts them)
+                n = b.snap
             v = args[1] * n
             return min(v, args[2]) if len(args) > 2 and args[2] > 0 else v
         if at == 10 and len(args) >= 2:  # per stack of another buff, counted when this buff was given
@@ -1706,6 +1718,10 @@ class Battle:
             return Battle._touch_event(skill, keys)
         if keys & {"RoundStart", "ToPosition"}:
             return "start"
+        if BUFFCOUNT_TP2 and keys <= {"TeamBuffNumber", "BuffNumber"} and _num(skill.get("TimePoint")) == 2:
+            # TimePoint 2 = before the owner's own touch: 5801's 58014141 (+2.0 set rate while [58014122] is
+            # there) came with his sets in Garena's buff_data, not at the rally start (see fire)
+            return "touch"
         if "GetPreCrit" in keys and PRE_CRIT:
             # "before the crit roll": checked at every touch, before its power (251601121: Garena gives its
             # crit damage buff again for every touch, it lasts one touch, and the power counts it)
@@ -1765,6 +1781,8 @@ class Battle:
                 if stype & DRIVING or (not skill.get("Trigger") and skill["ID"] in CHAINED):
                     continue
                 if self._event_at(skill, ctx) != ctx.event or (only and not only(skill)):
+                    continue
+                if BUFFCOUNT_TP2 and ctx.event == "touch" and pid != ctx.actor and _own_touch_only(skill):
                     continue
                 rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, None))
             if GRANTED:

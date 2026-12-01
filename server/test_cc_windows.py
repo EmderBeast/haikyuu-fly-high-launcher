@@ -132,5 +132,32 @@ check("the setter can be sent to attack", tried > 0 and ok == tried, f"{ok}/{tri
 check("someone sets for him: the best setter left (Garena cc3011: the libero)",
       stand_tried > 0 and stand_in == stand_tried, f"{stand_in}/{stand_tried}")
 
+# 4. the user's blocker and digger (Garena cc0112: a defence pick comes as a pair, e.g. (3, 10501) +
+#    (6, 25134111); the chosen player blocks with 10501, the chosen one digs; unchosen touches keep 10500 / 10600)
+blk_ok = blk_tried = 0
+for seed in range(20, 40):
+    live = room(seed)
+    for _ in range(4):
+        frs = frames_of(live.next_rally())
+        w = [(f, a) for f, a in windows(frs) if a is not None and a.formula_type == 4 and a.hit_player >= 13]
+        if not w:
+            continue
+        f, act = w[0]
+        offered = [(u.player_id, u.skill_id) for u in f.skill_data.ultimate_skills]
+        blocks = [o for o in offered if o[1] == 10501]
+        if not blocks:
+            continue
+        pid, sid = blocks[-1]
+        body = P.PVPUltimateSkillC2S()
+        v = body.values.add(); v.player_id, v.skill_id = pid, sid
+        body.base.frame_index = f.frame_index
+        frs2 = frames_of(live.apply_input(0x030A, body.SerializeToString()))
+        after = [h for h in hits(frs2) if h.formula_type == 6 and h.hit_player < 13]
+        blk_tried += 1
+        blk_ok += bool(after) and after[0].hit_player == pid and after[0].skill_id == 10501
+        break
+check("the user's blocker blocks, with 10501 (Garena cc0112)", blk_tried > 0 and blk_ok == blk_tried,
+      f"{blk_ok}/{blk_tried}")
+
 print("FAILED:" if fails else "all passed", fails or "")
 raise SystemExit(1 if fails else 0)
