@@ -9,7 +9,7 @@ from pathlib import Path
 import accounts
 TMP = Path(tempfile.mkdtemp()); accounts.ACCOUNTS = TMP
 import pvp; pvp.ACCOUNTS, pvp.STORE = TMP, TMP / "pvp.json"
-import server, matches  # noqa: F401  (server wires the modules up)
+import server, matches, engine  # noqa: F401  (server wires the modules up)
 P = matches.P
 fails = []
 
@@ -95,7 +95,7 @@ check("auto play still sends the user's windows", shown > 0, f"{shown}")
 check("the client's pick in auto play is played (tap 10 frames late)", played > 0, f"{played}")
 
 # 3. the setter sent to attack
-ok = tried = 0
+ok = tried = stand_in = stand_tried = 0
 for seed in range(3, 12):
     live = room(seed)
     for _ in range(4):
@@ -117,8 +117,20 @@ for seed in range(3, 12):
         spikes = [h for h in hs if h.formula_type == 5]
         if spikes and spikes[0].hit_player == act.hit_player and sets and sets[0].hit_player != act.hit_player:
             ok += 1
+            # the stand-in is the best setter on court but the one who touched the ball before
+            before = [h for h in hits(frs2) if h.hit_player < 13]
+            i = before.index(sets[0])
+            court = {p.player_id for f in frs2 for p in f.player_data if p.player_id < 13 and not p.clear_curve}
+            pool = [p for p in court if p not in (act.hit_player, before[i - 1].hit_player if i else -1)]
+            if pool:
+                best = max(pool, key=lambda p: live.stats.get(p, {}).get(engine.ATTR[engine.SET], 0))
+                stand_in += live.stats[sets[0].hit_player].get(engine.ATTR[engine.SET], 0) == \
+                    live.stats[best].get(engine.ATTR[engine.SET], 0)
+                stand_tried += 1
         break
 check("the setter can be sent to attack", tried > 0 and ok == tried, f"{ok}/{tried}")
+check("someone sets for him: the best setter left (Garena cc3011: the libero)",
+      stand_tried > 0 and stand_in == stand_tried, f"{stand_in}/{stand_tried}")
 
 print("FAILED:" if fails else "all passed", fails or "")
 raise SystemExit(1 if fails else 0)

@@ -15,6 +15,7 @@ result, decided by the players' attributes the way Garena's server did it as far
 import json
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -132,6 +133,22 @@ class Power:
     des: str
 
 
+SPIKE_SKILLS_IN_SET = True  # see simulate.add
+
+
+def with_crit_dmg(pw: "Power", gain: float) -> "Power":
+    """The same critical touch with its crit damage (爆伤) higher by gain."""
+    m = re.search(r"\(爆伤\)([0-9.]+)", pw.des)
+    if not m or not pw.crit:
+        return pw
+    old = float(m.group(1))
+    new = old + gain
+    f = new / old if old else 1.0
+    v = pw.value * f
+    des = re.sub(r"^[0-9.]+ =", f"{v:.3f} =", pw.des.replace(m.group(0), f"(爆伤){new:.4g}", 1))
+    return Power(v, pw.ball * f, pw.crit, des)
+
+
 # per-action crit rate / crit damage / bonus property (105..125) by the stat the action uses
 ACTION_CRIT = {0: 105, 1: 108, 2: 111, 3: 114, 4: 117, 5: 120, 6: 123}
 
@@ -151,7 +168,7 @@ def crit_stats(get, formula: int, prop: int) -> tuple[float, float, float]:
 
 
 def power(stats: dict, pid: int, formula: int, rng=random, multiplier: float = 1.0, battle=None,
-          ctx=None) -> Power:
+          ctx=None, add: float = 0.0) -> Power:
     """power_des: attribute * multiplier * crit damage * damage bonus * power * restraint * k.
     With a skills.Battle the attributes include buffs and Type 6 buffs add to the multiplier."""
     get = (lambda p: battle.attr(pid, p)) if battle else (lambda p: stats.get(pid, {}).get(p, 0.0))
@@ -171,6 +188,9 @@ def power(stats: dict, pid: int, formula: int, rng=random, multiplier: float = 1
     attr = attr or 1000.0
     if battle:
         multiplier *= battle.power_mult(pid, prop)
+    # the hand serve's -0.2 / +0.2 adds to the serve skill's rate (cc3011, 5503's 55032121 at 1.4: Perfect
+    # 1.6, not 1.68)
+    multiplier += add
     crit_dmg = 1.5 + dmg if crit else 1.0
     dmg_bonus = 1.0 + bonus
     k = K.get(formula, 1)
@@ -314,17 +334,25 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         # the touch is played with the chosen ultimate: the skills that look at the touch's skill (tag checks
         # such as 57013121 "your players use a skill of your Lineup Specialty's type") see it, as in Garena's
         # frames, where the touch already carries the ultimate's id (calibrate.py replays it that way)
+        set_before = set_dmg(steps[-1]) if battle and formula == SPIKE and steps else None
         ctx = battle.before_touch(pid, formula, link, pick_[1] if mine else DEFAULT_SKILL[formula]) if battle else None
         if mine:
             ctx.gate = GATE[formula]
             if not battle.cast_driving(ctx, pick_[1]):
                 ctx.skill_id = DEFAULT_SKILL[formula]
-        mult = 1.0
+        if set_before is not None and SPIKE_SKILLS_IN_SET:
+            # Garena works the set out when the spike is announced: crit damage the spike's skills give the
+            # setter already counts for the set (5501's 55013133 +0.15 from 55013121's before-skill: 242 of
+            # 284 critical sets with a new stack are 0.15 higher, 233 of 236 without one are equal)
+            gain = set_dmg(steps[-1]) - set_before
+            if gain > 1e-9:
+                steps[-1].power = with_crit_dmg(steps[-1].power, gain)
+        hand_add = 0.0
         if formula == SERVE and team == user and inputs.get("hand"):
-            mult = HAND_SERVE.get(inputs["hand"], 1.0)
+            hand_add = HAND_SERVE.get(inputs["hand"], 1.0) - 1.0
             if ctx:
                 ctx.hand = inputs["hand"]
-        pw = power(stats, pid, formula, rng, multiplier=mult, battle=battle, ctx=ctx)
+        pw = power(stats, pid, formula, rng, battle=battle, ctx=ctx, add=hand_add)
         ref = opp_ball if opp_ball is not None else (opp.ball if opp else None)
         x = advantage(pw.ball, ref, formula) if ref else 0.0
         result = forced if forced is not None else roll_result(formula, last_result, link, x, rng)
@@ -461,7 +489,9 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
             weights_ = [stats.get(p, {}).get(ATTR[formula], 1) + 1 for p in pool]
             return rng.choices(pool, weights=weights_)[0]
         if formula == SET:
-            return setter if setter not in exclude else rng.choice(ids)
+            if setter not in exclude:
+                return setter
+            return stand_in_setter(team, exclude)
         if formula == SPIKE:
             # Garena lets the back row attack as well: 67 of 121 captured spikes came from players
             # outside the front row (check_match.py), so everyone but the setter and the libero may spike
@@ -474,6 +504,20 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         if formula == BLOCK:
             return rng.choice(court.front(team))
         return rng.choice(ids)
+
+    def set_dmg(st):
+        """Crit damage of a critical set's toucher as the set would count it now (None: no such set)."""
+        if st.formula != SET or not st.power.crit:
+            return None
+        return crit_stats(lambda k: battle.attr(st.player, k), SET, ATTR[SET])[1]
+
+    def stand_in_setter(team, exclude):
+        """Who sets when the setter cannot (he took the ball before or is sent to attack): Garena gives the
+        set to the player on court with the best set stat, the libero too, leaving out the player who
+        touched the ball before and the attacker (168 of 187 such sets in the captures; at random 1 in 4,
+        the libero was never chosen; scratch subset.py)."""
+        pool = [p for p in court.stance[team] if p not in exclude] or list(court.stance[team])
+        return max(pool, key=lambda p: (stats.get(p, {}).get(ATTR[SET], 0), -court.stance[team].index(p)))
 
     def serve_receiver(team):
         """Who takes the serve: with a hand serve side the receiver standing closest to that side
@@ -524,15 +568,13 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         elif formula == DIG_SERVE:
             st = add(DIG_SERVE, serve_receiver(team), 2, attack.power, NONE)
         elif formula == SET:
-            setter = pick(team, SET, exclude=(prev.player,))
+            spiker_ = ()
             if team == user and battle and show_windows:
                 # Garena's attack window offers the setter too (1683 of 1691 captured windows): if the user
-                # sends him to attack, someone else sets
-                if any(p == setter for p, _ in inputs.get("ults", {}).get(windows[0], [])):
-                    others = [p for p in court.stance[team] if p not in (prev.player, setter)
-                              and court.jobs.get(p) != JOB_LIBERO]
-                    if others:
-                        setter = rng.choice(others)
+                # sends him to attack, someone else sets (pick -> stand_in_setter; cc3011: the libero, the
+                # best setter left). The set waits for the window, so the user's attacker is known here
+                spiker_ = tuple(p for p, _ in inputs.get("ults", {}).get(windows[0], []))
+            setter = pick(team, SET, exclude=(prev.player,) + spiker_)
             st = add(SET, setter, 3, None, prev.result)
             window(st)
         elif formula == SPIKE:

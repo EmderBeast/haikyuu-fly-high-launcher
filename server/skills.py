@@ -63,12 +63,19 @@ TAG_KEYS = {"GetBuffTag", "LoseBuffTag", "HaveBuffTag"}  # their Value names the
 # trigger keys that never keep an ultimate out of a window (none of them is a failed_condition in the 3741
 # captured windows with failed_skill_infos)
 WINDOW_IGNORED: set = set()
-WINDOW_ORDER = ("energy", "cd", "trigger")  # which reason Garena names first
+WINDOW_ORDER = ("energy", "cd", "silence", "trigger")  # which reason Garena names first
+# Type 16 buffs: "opponent players cannot cast Spike / Receive Ultimates" (5602's 56022121 ModifyTarget 4 /
+# 56022141 5); they lock only real ultimates (SkillUniqueType 1) of that gate: captured windows with the buff
+# on: 23 of 28 such spike ultimates NoSlienced (the rest offered), never 55022111 / 57022111 / 111851111
+SILENCE_GATE = {4: "spike", 5: "catch", 6: "block"}
 LATE_CROSSING_CD = True  # see Battle.received
 SEL6_PASSIVES = True  # see Battle._cd_skills
 TARGETS_20_15_12_30 = True  # see Battle._targets
 PRETICK_ANSWER = True  # see Battle.add_buff
 ARGS16 = True  # see Battle._buff_value
+PRE_CRIT = True  # GetPreCrit triggers (see Battle.event_of)
+SELF_RATIO = True  # ArgsType 3 on its own property: of the buffed value (see Battle._buff_value)
+RATIO_PER_TOUCH = True  # ...worked out once per touch, as Garena gives it again after every touch
 ARGS4 = True  # see Battle._buff_value
 GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
 SPEC_HOME = True  # TeamSpecific too: own = home, other = away, for both sides
@@ -356,6 +363,7 @@ class Battle:
         self.cd: dict[tuple[int, int], list] = {}  # (pid, skill id) -> [unit, left]
         self._answering = False  # inside the before-skills of the touch that answers a crossing
         self.hand_hint = 0  # replays: the hand serve result read from the capture (calibrate.py)
+        self._ratio_busy: set = set()  # self-ratio buffs being worked out (see _buff_value)
         self._late: set = set()  # (entity, buff) given with a block that do not count for it yet
         self._late_on = False
         self._block_now = False
@@ -911,6 +919,23 @@ class Battle:
             # them (5302 [315, 10000]: +1600 flat = TA15; 235102145 [304, 33, 3000]: 0.33 % per point, max 30 %)
             if args[0] == STAMINA:
                 base = self.energy.get(owner, ENERGY_MAX)
+            elif SELF_RATIO and args[0] < TA_FIRST and args[0] in _flat(b.row.get("ModifyTarget")):
+                # a ratio of the same property ("Awareness is doubled", 5503's 55033111 [9, 10000]) is taken
+                # of the current value with the other buffs, without itself: Garena's property_data takes it
+                # off (0.764) and gives it again (1.528) at every touch of the owner
+                if b.id in self._ratio_busy:
+                    return 0.0
+                now = len(self.history)
+                snap = getattr(b, "ratio_snap", None)
+                if RATIO_PER_TOUCH and snap is not None and snap[0] == now:
+                    base = snap[1]
+                else:
+                    self._ratio_busy.add(b.id)
+                    try:
+                        base = self.attr(owner, args[0])
+                    finally:
+                        self._ratio_busy.discard(b.id)
+                    b.ratio_snap = (now, base)
             else:
                 base = self.attr(owner, args[0], raw=args[0] < TA_FIRST)
             v = base * 10000 * args[1] / 10000
@@ -1213,6 +1238,10 @@ class Battle:
             return ctx.skill_id >= 100000
         if key == "GetProperty":
             return self.attr(owner, arg) * (10000 if arg >= 7 else 1)
+        if key == "GetPreCrit" and PRE_CRIT:
+            # the owner's crit rate before the roll, in GetProperty's units (251601121 "> 2000" with its
+            # buff "crit damage + crit rate over 20 %"; Args 98 is no property)
+            return self.attr(owner, 9) * 10000
         if key == "SkillResonanceNumber":
             return self.cards[owner].skill_resonance_unlock_level
         if key == "OwnPlayerPosition":
@@ -1677,6 +1706,10 @@ class Battle:
             return Battle._touch_event(skill, keys)
         if keys & {"RoundStart", "ToPosition"}:
             return "start"
+        if "GetPreCrit" in keys and PRE_CRIT:
+            # "before the crit roll": checked at every touch, before its power (251601121: Garena gives its
+            # crit damage buff again for every touch, it lasts one touch, and the power counts it)
+            return "touch"
         if "TagTypeSkillCDComplete" in keys:
             return "cd"
         if "SkillEnterCD" in keys:
@@ -2034,6 +2067,8 @@ class Battle:
                     continue
                 if (pid, skill["ID"]) in self.cd:
                     continue
+                if self.silenced(pid, skill, gate):
+                    continue
                 need = max(_num(skill.get("RemainEnergy")), max(_flat(skill.get("EnergyCostList")) or [0])) / 10000
                 if self.energy.get(pid, 0) < need:
                     continue
@@ -2095,6 +2130,7 @@ class Battle:
                           skill_id=sid, driving=True, gate=gate)
                 need = max(_num(skill.get("RemainEnergy")), max(_flat(skill.get("EnergyCostList")) or [0])) / 10000
                 checks = {"trigger": lambda: self._failed_key(skill, pid, ctx),
+                          "silence": lambda: "NoSlienced" if self.silenced(pid, skill, gate) else None,
                           "cd": lambda: "CD" if self._cooling(pid, sid, kind) else None,
                           "energy": lambda: "RemainEnergy" if self.energy.get(pid, 0) < need else None}
                 reason = None
@@ -2110,6 +2146,13 @@ class Battle:
                 else:
                     failed.append((pid, sid, reason))
         return offered, failed
+
+    def silenced(self, pid: int, skill: dict, gate: str) -> bool:
+        """An ultimate of this gate the player cannot cast now (Type 16 buff, see SILENCE_GATE)."""
+        if _num(skill.get("SkillUniqueType")) != 1:
+            return False
+        return any(_num(b.row.get("Type")) == 16 and SILENCE_GATE.get(m) == gate
+                   for b in self._active(pid) for m in _flat(b.row.get("ModifyTarget")))
 
     def _cooling(self, pid: int, sid: int, kind: str) -> bool:
         """Still cooling down for this window. In a defence window the other side's attack crosses the net
