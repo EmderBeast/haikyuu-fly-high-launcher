@@ -306,11 +306,12 @@ def _cc_result(formula: int, team: int, user: int, result: int, steps: list, rol
 
 
 def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, inputs=None, user=HOST,
-             behind_libero=(), auto=False, cc=False, show_windows=True) -> Rally:
+             behind_libero=(), auto=False, cc=False, show_windows=True, policy=None) -> Rally:
     """Plays one rally. court = rallygen.Court (stance, jobs, positions); battle = skills.Battle
     (optional) runs the players' skills and buffs around every touch. inputs = the user team's
     choices for this rally: {"hand": 1..3, "ults": {window index: [(player, skill)]},
-    "morale": touch index}; the other team casts its ultimates itself."""
+    "morale": touch index}; the other team casts its ultimates itself. policy (ccai.Policy) makes the
+    user team's choices instead of the client."""
     rally = Rally()
     steps = rally.steps
     inputs = inputs or {}
@@ -327,7 +328,7 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         team = team_of(pid)
         morale_cast = bool(battle and team == user and inputs.get("morale") is not None
                            and len(steps) >= inputs["morale"] and battle.cast_morale(user))
-        ai_morale = bool(battle and team != user and battle.cast_morale(team))  # the AI releases it at once
+        ai_morale = bool(battle and (team != user or policy) and not morale_cast and battle.cast_morale(team))  # the AI releases it at once
         ready_before = bool(battle and battle.morale_ready(user))
         pick_ = chosen.pop((team, GATE.get(formula)), None)
         mine = bool(battle and pick_ and pick_[0] == pid)
@@ -433,6 +434,11 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
                 set_step.window = (idx, kind, offered, failed)
                 if idx in inputs.get("ults", {}) or not auto:
                     mine_ = [o for o in inputs.get("ults", {}).get(idx, []) if o in offered]
+            if team == user and policy:
+                kind = "spike" if team == atk else "defense"
+                offered, _ = battle.window(team, kind, court.stance[team], court.front(team))
+                mine_ = policy.choose(kind, offered, court.front(team), set_step.player,
+                                      sum(s.formula == SPIKE and team_of(s.player) == user for s in steps))
             if mine_ is not None:
                 picks = mine_
             elif team == user and not auto and not show_windows:

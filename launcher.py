@@ -339,6 +339,10 @@ class Launcher:
                                    activebackground="#a07400", command=self.open_admin, **btn)
         self.admin_window = None
         self.admin_shown = False
+        # CC-KI: the private server plays the club contest choices itself (server/ccai.py, read per match)
+        self.ccai_btn = tk.Button(mode_frame, text="CC-KI: aus", bg="#0f3460", activebackground="#1a5276",
+                                  command=self.ccai_clicked, **btn)
+        self.ccai_btn.pack(pady=(0, 10))
 
         # emulator choice
         emu_row = tk.Frame(self.root, bg=BG)
@@ -496,6 +500,7 @@ class Launcher:
             self.mode_label.configure(fg=color)
             self.private_btn.configure(relief="sunken" if wanted == "private" else "flat")
             self.garena_btn.configure(relief="sunken" if wanted == "garena" else "flat")
+            self.show_ccai()
         self.ui(apply)
 
     def fill_emulators(self):
@@ -571,6 +576,39 @@ class Launcher:
             self.admin_btn.pack_forget()
             self.admin_shown = False
         self.root.after(2000, self.poll_admin)
+
+    def ccai_file(self) -> Path:
+        return self.base / "server" / "accounts" / "cc_ai.json"  # server/ccai.py SWITCH
+
+    def ccai_on(self) -> bool:
+        try:
+            return json.loads(self.ccai_file().read_text(encoding="utf-8")).get("on") is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def ccai_usable(self) -> bool:
+        """Only on the own private server: Garena's and other people's servers never play for the user."""
+        return self.settings["mode"] == "private" and not self.remote()
+
+    def show_ccai(self):
+        usable, on = self.ccai_usable(), self.ccai_on()
+        text = "CC-KI: an" if on and usable else "CC-KI: aus" if usable else "CC-KI: nur privat"
+        self.ccai_btn.configure(text=i18n.tr(text), state="normal" if usable else "disabled",
+                                bg="#2e7d32" if on and usable else "#0f3460")
+
+    def ccai_clicked(self):
+        if not self.ccai_usable():
+            return
+        on = not self.ccai_on()
+        try:
+            self.ccai_file().parent.mkdir(parents=True, exist_ok=True)
+            self.ccai_file().write_text(json.dumps({"on": on}), encoding="utf-8")
+        except OSError as e:
+            self.log(f"CC-KI: {e}")
+            return
+        self.log("CC-KI an: gilt ab dem nächsten Club-Contest-Match, auf allen verbundenen Emulatoren." if on
+                 else "CC-KI aus: gilt ab dem nächsten Club-Contest-Match.")
+        self.show_ccai()
 
     def open_admin(self):
         if self.admin_window and self.admin_window.win.winfo_exists():

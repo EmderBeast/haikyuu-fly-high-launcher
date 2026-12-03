@@ -758,6 +758,8 @@ def build_room(args_pb: bytes, acc, gid: int, name: str) -> tuple[bytes, Match] 
         info.seed = random.getrandbits(31)
         mask = decide(info.home.power, info.away.power)[1] or 0b001
         live = livematch.LiveMatch(info, point_chance(info.home.power, info.away.power))
+        import ccai  # noqa: PLC0415  (launcher switch "CC-KI")
+        ccai.attach(live)
         return create.SerializeToString(), Match(info, False, mask, live)
     else:
         won, mask = decide(info.home.power, info.away.power)

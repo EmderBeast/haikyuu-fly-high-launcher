@@ -199,6 +199,8 @@ class LiveMatch:
         self.auto_skill = False  # auto play (0x030C): the client picks in the windows (see engine.window)
         # the user's ultimate windows go to the client, in auto play too (realtime PvP: off, no inputs there)
         self.show_windows = True
+        self.policy = None  # ccai.Policy: the server makes the user's choices (club boss, launcher switch)
+        self.ai_swaps: list[tuple[int, int, int]] = []  # its substitutions, shown in the rally's frame 1
         self.power_tot: dict[int, list[float]] = {}  # player -> [attack, defence] power this match
         # rally number -> (frames as sent, hand serve result or None): the last version of every rally,
         # from which the result message's statistics are counted (matches.live_statistics)
@@ -221,6 +223,9 @@ class LiveMatch:
         self.rally_no += 1
         self.inputs = {}
         self.seed = random.getrandbits(32)
+        self.ai_swaps = [(HOST, on, off) for on, off in self.policy.substitutions()] if self.policy else []
+        self.pending_subs += self.ai_swaps
+        self.subs_left[HOST] -= len(self.ai_swaps)
         self.apply_subs()
         self._before = (list(self.score), self.serve, {k: list(v) for k, v in self.stance.items()},
                         self.global_frame, self.battle.snapshot() if self.battle else None, dict(self.lib_for),
@@ -356,7 +361,7 @@ class LiveMatch:
         self.score, self.serve, self.global_frame = list(score), serve, gframe
         self.stance = {k: list(v) for k, v in stance.items()}
         self.lib_for = dict(lib_for)
-        swaps, sent_stance = [], None
+        swaps, sent_stance = list(self.ai_swaps), None
         if snap is not None:
             self.battle.restore(snap)
         point = HOST if random.random() < self.win_chance else GUEST
@@ -374,7 +379,8 @@ class LiveMatch:
             energy0 = dict(self.battle.energy) if self.battle else None
             played = engine.simulate(court, self.serve, self.stats, rng=random.Random(self.seed),
                                      battle=self.battle, inputs=self.inputs, behind_libero=behind,
-                                     auto=self.auto_skill, cc=self.cc, show_windows=self.show_windows)
+                                     auto=self.auto_skill, cc=self.cc, show_windows=self.show_windows,
+                                     policy=self.policy)
             point = played.winner
             for st in played.steps:  # attack / defence power of every touch, for the score display
                 tot = self.power_tot.setdefault(st.player, [0.0, 0.0])

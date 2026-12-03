@@ -15,6 +15,12 @@ PHRASES = [
     # buttons / labels
     ("Update verfügbar – hier laden", "Update available – get it here"),
     ("Spiel neu starten", "Restart game"),
+    ("CC-KI: an", "CC AI: on"),
+    ("CC-KI: aus", "CC AI: off"),
+    ("CC-KI: nur privat", "CC AI: private only"),
+    ("CC-KI an: gilt ab dem nächsten Club-Contest-Match, auf allen verbundenen Emulatoren.",
+     "CC AI on: from the next Club Contest match, on every connected emulator."),
+    ("CC-KI aus: gilt ab dem nächsten Club-Contest-Match.", "CC AI off: from the next Club Contest match."),
     ("JP = Karten und Inhalte der japanischen Fassung", "JP = cards and content of the Japanese version"),
     ("Inhalte:", "Content:"),
     ("JP geht noch nicht, es fehlt:", "JP is not possible yet, missing:"),
