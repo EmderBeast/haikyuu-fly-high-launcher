@@ -79,6 +79,7 @@ ARGS9_POWER_SNAP = True  # ArgsType 9 power buffs: stacks counted when given (se
 BUFFCOUNT_TP2 = True  # see Battle.event_of
 TAG_CD_CUT_ONLY = True  # see Battle._passes
 END_COUNT_CHECK = True  # see Battle.rally_end
+MORALE_VARIANT = True  # lent morale skills replace the morale skill (see _arm_all)
 RATIO_PER_TOUCH = True  # ...worked out once per touch, as Garena gives it again after every touch
 ARGS4 = True  # see Battle._buff_value
 GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
@@ -1949,6 +1950,11 @@ class Battle:
                 inner = BUFFS.get(args[0]) if args else None
                 if not inner or _num(inner.get("Type")) in (6, 19, 3):
                     continue
+                if MORALE_VARIANT and args and _num(SKILLS.get(args[0], {}).get("Type")) == 20:
+                    # a lent morale skill (Bokuto 17041132 -> 311 "Team Morale Awakening becomes +40 %") replaces
+                    # the team's morale skill (cast_morale); it is no buff of its own: club contest captures, boss
+                    # touches with 311 armed in rally 0 were 1.3-1.4 x too high, Garena's property_data had no 311
+                    continue
                 self.remove_buff(entity, b.id)
                 late = BLOCK_LATE and self._block_now
                 if late:
@@ -2230,11 +2236,23 @@ class Battle:
     def morale_ready(self, team: int) -> bool:
         return self.morale[team] >= MORALE_MAX and not self.morale_active[team]
 
+    def morale_variant(self, team: int) -> int | None:
+        """The team's morale skill when a card lent it its own (armed buff holding a Type 20 skill)."""
+        for entity, have in self.buffs.items():
+            if entity == ("t", team) or (entity[0] == "p" and self.team_of(entity[1]) == team):
+                for b in have.values():
+                    a = self._args(b.row) if _num(b.row.get("Type")) == 7 else None
+                    if a and _num(SKILLS.get(a[0], {}).get("Type")) == 20:
+                        return a[0]
+        return None
+
     def cast_morale(self, team: int, skill_id: int = 300, force: bool = False) -> bool:
         """Morale skill (300 = all players +20 % basic stats for 8 touches; cards can swap in their own
         variant, e.g. 311). Morale goes back to 0."""
         if not force and not self.morale_ready(team):
             return False
+        if MORALE_VARIANT and skill_id == 300:
+            skill_id = self.morale_variant(team) or 300
         skill = SKILLS.get(skill_id) or SKILLS.get(300)
         if not skill:
             return False
