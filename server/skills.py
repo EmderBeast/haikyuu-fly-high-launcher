@@ -78,6 +78,7 @@ SELF_RATIO = True  # ArgsType 3 on its own property: of the buffed value (see Ba
 ARGS9_POWER_SNAP = True  # ArgsType 9 power buffs: stacks counted when given (see _buff_value)
 BUFFCOUNT_TP2 = True  # see Battle.event_of
 TAG_CD_CUT_ONLY = True  # see Battle._passes
+TAGCD_SECOND_PASS = True  # see Battle.rally_start
 END_COUNT_CHECK = True  # see Battle.rally_end
 MORALE_VARIANT = True  # lent morale skills replace the morale skill (see _arm_all)
 RATIO_PER_TOUCH = True  # ...worked out once per touch, as Garena gives it again after every touch
@@ -2006,6 +2007,11 @@ class Battle:
             # damage when Korai's crit rate is over 100 %) came right after 57018131 / 11093146 raised it
             self.fire(Ctx("start"), only=lambda sk: {t.get("Key") for t in sk.get("Trigger") or []}
                       <= {"GetProperty", "GetOwnTeamProperty", "ComeOnPlayer"})
+        if TAGCD_SECOND_PASS:
+            # lent cooldown checks (5702's 57021131 -4 / 57021141 +15 %, lent with 57021121 in the same start pass)
+            # once more after it: Garena gave 5702 and 5203 the +15 % from the first serve of the match on
+            self.fire(Ctx("start"), only=lambda sk: "GetMyUniqueSkillTagCD" in {t.get("Key") for t in sk.get("Trigger") or []},
+                      strict=True)
 
     def before_touch(self, pid: int, formula: int, link: int, skill_id: int) -> Ctx:
         ctx = Ctx("touch", pid, formula, link, skill_id=skill_id)
