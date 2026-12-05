@@ -425,6 +425,10 @@ async def handle_login(client: GameClient, pb_data: bytes):
             body = wire.body_to_pb(bytes.fromhex(m["body_hex"]), m["flags"])
             await client.send_packet(MSG_FAVOR_INFO, favor_info(client.account, body), compress=bool(m["flags"] & 2))
             continue
+        if m["msg_id"].upper() == "0X2201":  # furniture pack: this player's furniture (0x2304)
+            body = wire.body_to_pb(bytes.fromhex(m["body_hex"]), m["flags"])
+            await client.send_packet(0x2201, homestead.patch_pack(client, body), compress=bool(m["flags"] & 2))
+            continue
         if m["msg_id"].upper() == "0X2301":  # home: this player's room levels
             body = wire.body_to_pb(bytes.fromhex(m["body_hex"]), m["flags"])
             await client.send_packet(0x2301, homestead.patch_info(client, body), compress=bool(m["flags"] & 2))

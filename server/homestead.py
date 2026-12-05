@@ -396,8 +396,14 @@ def furnitures(client) -> dict:
         pass
     g = _garden(entry(client))
     out = {}
-    for sc in info.furnitures_scene:
-        for f in sc.furnitures:
+    d = entry(client)
+    if "furn" in d:  # the furniture as this player placed it (0x2304)
+        scenes = [[P.HomeFurniture.FromString(bytes.fromhex(r)) for r in pieces.values()]
+                  for pieces in d["furn"]["scenes"].values()]
+    else:
+        scenes = [list(sc.furnitures) for sc in info.furnitures_scene]
+    for pieces in scenes:
+        for f in pieces:
             if f.conf_id == LAND_CONF or f.conf_id in MACHINES:
                 c = P.HomeFurniture()
                 c.CopyFrom(f)
@@ -964,6 +970,167 @@ def on_login(client) -> list[tuple[int, bytes]]:
     return out
 
 
+# --- furniture: placing, moving, putting away (0x2304 / 0x2323) -----------------------------------------------
+# 0x2304 HomeFurnitureEditC2S{scene_id, update HomeFurnitureEdit, clear_all} -> HomeFurnitureEditS2C. Before, the
+# server replayed one captured reply (someone else's furniture) for every edit. Garena capture decoded_tshark.json
+# (n 939 / 2949 / 2950 and 960 / 2979 / 2980, scene 3):
+#   - placing from the pack: request {pack_inst_id, room_id, direction, coord}; reply update = the request with
+#     home_inst_id (a new id) and config_id filled in, the same entry again in `updates`; then 0x2202
+#     FurniturePackItemChangeS2C{items {inst = pack_inst_id, conf, number = what is left}}
+#   - putting away: request {home_inst_id, room_id, is_home_delete}; reply update {home_inst_id, config_id,
+#     is_home_delete} (and in `updates`); then 0x2202 with the item back in the pack (count 1, a new pack inst id
+#     because the pack had none of it left)
+# From the client (HomesteadMessageHandler::OnReceivedFurnitureEdit / OnFinishEdit): clear_all resets the scene's
+# own furniture; 0x2323 HomeFurnitureEditFinishC2S{scene_id, save} ends the editing, save false = the client
+# reverts the scene. Comfort does not change (comfort info: "not affected by furniture placement").
+# Assumptions (no capture): moving = an update with home_inst_id and the new place, answered like a placement;
+# clear_all puts every piece of the scene except garden lands / machines back into the pack; save false puts the
+# furniture and the pack back to how they were when the editing started; refused -> err FAILED.
+MSG_FURN_EDIT, MSG_FURN_FINISH = 0x2304, 0x2323
+
+
+def _furn(client) -> dict:
+    """This player's placed furniture and furniture pack: {"scenes": {scene: {home inst: hex}}, "pack": {conf:
+    {"inst", "number"}}}, taken from the baseline on first use."""
+    d = entry(client)
+    f = d.get("furn")
+    if f is None:
+        info = P.HomeInfoS2C()
+        pack = P.FurniturePackItemInfoS2C()
+        try:
+            info.ParseFromString(client.account.b.pb("0x2301"))
+            pack.ParseFromString(client.account.b.pb("0x2201"))
+        except Exception:
+            pass
+        f = d["furn"] = {
+            "scenes": {str(sc.scene_id): {str(x.inst_id): x.SerializeToString().hex() for x in sc.furnitures}
+                       for sc in info.furnitures_scene},
+            "pack": {str(i.conf_id): {"inst": i.inst_id, "number": i.number} for i in pack.items}}
+    return f
+
+
+def _pack_entry(conf: int, e: dict) -> "P.ItemFurniture":
+    return P.ItemFurniture(inst_id=e["inst"], conf_id=conf, number=e["number"])
+
+
+def _edit_echo(f: "P.HomeFurniture", **extra) -> "P.HomeFurnitureEdit":
+    out = P.HomeFurnitureEdit(home_inst_id=f.inst_id, config_id=f.conf_id, room_id=f.room_id, direction=f.direction,
+                              place_area_id=f.place_area_id, **extra)
+    out.coord.CopyFrom(f.coord)
+    return out
+
+
+async def handle_furniture_edit(client, pb: bytes):
+    import copy
+    req = P.HomeFurnitureEditC2S.FromString(pb)
+    st = _furn(client)
+    d = entry(client)
+    if "furn_backup" not in d:  # the state to go back to if the editing is cancelled
+        d["furn_backup"] = copy.deepcopy(st)
+    scene = st["scenes"].setdefault(str(req.scene_id), {})
+    u = req.update
+    out = P.HomeFurnitureEditS2C(scene_id=req.scene_id)
+    changed: list[tuple[int, dict]] = []
+
+    def refuse(why: str):
+        log.info(f"  HOME furniture edit scene {req.scene_id}: refused ({why})")
+        return client.send_packet(MSG_FURN_EDIT, P.HomeFurnitureEditS2C(err=FAILED, scene_id=req.scene_id).SerializeToString())
+
+    def put_back(f: "P.HomeFurniture"):
+        e = st["pack"].get(str(f.conf_id))
+        if e is None or e["number"] <= 0:
+            e = st["pack"][str(f.conf_id)] = {"inst": client.account._new_inst(), "number": 0}
+        e["number"] += 1
+        changed.append((f.conf_id, e))
+
+    if req.clear_all:
+        out.clear_all = True
+        for key, raw in list(scene.items()):
+            f = P.HomeFurniture.FromString(bytes.fromhex(raw))
+            if f.conf_id == LAND_CONF or f.conf_id in MACHINES:
+                continue
+            del scene[key]
+            put_back(f)
+            out.updates.append(P.HomeFurnitureEdit(home_inst_id=f.inst_id, config_id=f.conf_id, is_home_delete=True))
+    elif u.home_inst_id and u.is_home_delete:  # putting a piece away
+        raw = scene.pop(str(u.home_inst_id), None)
+        if raw is None:
+            return await refuse("unknown piece")
+        f = P.HomeFurniture.FromString(bytes.fromhex(raw))
+        put_back(f)
+        out.update.CopyFrom(P.HomeFurnitureEdit(home_inst_id=f.inst_id, config_id=f.conf_id, is_home_delete=True))
+        out.updates.append(out.update)
+    elif u.home_inst_id:  # moving a placed piece
+        raw = scene.get(str(u.home_inst_id))
+        if raw is None:
+            return await refuse("unknown piece")
+        f = P.HomeFurniture.FromString(bytes.fromhex(raw))
+        f.room_id, f.direction, f.place_area_id = u.room_id, u.direction, u.place_area_id
+        f.coord.CopyFrom(u.coord)
+        scene[str(f.inst_id)] = f.SerializeToString().hex()
+        out.update.CopyFrom(_edit_echo(f))
+        out.updates.append(out.update)
+    elif u.pack_inst_id:  # placing a piece from the pack
+        conf = next((int(c) for c, e in st["pack"].items() if e["inst"] == u.pack_inst_id), 0)
+        e = st["pack"].get(str(conf))
+        if not conf or e["number"] <= 0:
+            return await refuse("not in the pack")
+        e["number"] -= 1
+        changed.append((conf, e))
+        f = P.HomeFurniture(room_id=u.room_id, inst_id=client.account._new_inst(), conf_id=conf, direction=u.direction,
+                            place_area_id=u.place_area_id)
+        f.coord.CopyFrom(u.coord)
+        scene[str(f.inst_id)] = f.SerializeToString().hex()
+        out.update.CopyFrom(_edit_echo(f, pack_inst_id=u.pack_inst_id))
+        out.updates.append(out.update)
+    else:
+        return await refuse("empty request")
+    client.account.save()
+    pvp.save()
+    await client.send_packet(MSG_FURN_EDIT, out.SerializeToString())
+    if changed:
+        change = P.FurniturePackItemChangeS2C()
+        for conf, e in changed:
+            change.items.append(_pack_entry(conf, e))
+        await client.send_packet(MSG_PACK_CHANGE, change.SerializeToString())
+    log.info(f"  HOME furniture edit scene {req.scene_id}: {len(out.updates)} piece(s), pack {[(c, e['number']) for c, e in changed]}")
+
+
+async def handle_furniture_finish(client, pb: bytes):
+    req = P.HomeFurnitureEditFinishC2S.FromString(pb)
+    d = entry(client)
+    backup = d.pop("furn_backup", None)
+    if backup is not None and not req.save:  # cancelled: furniture and pack as before the editing
+        now = d.get("furn") or {}
+        change = P.FurniturePackItemChangeS2C()
+        for conf, e in backup["pack"].items():
+            if (now.get("pack", {}).get(conf) or {}) != e:
+                change.items.append(_pack_entry(int(conf), e))
+        for conf, e in (now.get("pack") or {}).items():
+            if conf not in backup["pack"]:
+                change.items.append(P.ItemFurniture(inst_id=e["inst"], conf_id=int(conf), number=0))
+        d["furn"] = backup
+        if change.items:
+            await client.send_packet(MSG_PACK_CHANGE, change.SerializeToString())
+    pvp.save()
+    await client.send_packet(MSG_FURN_FINISH, P.HomeFurnitureEditFinishS2C(
+        scene_id=req.scene_id, save=req.save).SerializeToString())
+    log.info(f"  HOME furniture editing of scene {req.scene_id} {'saved' if req.save else 'cancelled'}")
+
+
+def patch_pack(client, body: bytes) -> bytes:
+    """The login FurniturePackItemInfoS2C with this player's furniture (crops stay as they are)."""
+    d = entry(client)
+    if "furn" not in d:
+        return body
+    pack = P.FurniturePackItemInfoS2C.FromString(body)
+    del pack.items[:]
+    for conf, e in sorted(d["furn"]["pack"].items()):
+        if e["number"] > 0:
+            pack.items.append(_pack_entry(int(conf), e))
+    return pack.SerializeToString()
+
+
 # --- rooms: upgrading an indoor area --------------------------------------------------------------------
 # 0x2306 HomeIndoorAreaLevelUpC2S{1=area_id 2=deletes} (HomesteadMessageHandler::RequestIndoorAreaUpgrade).
 # The client (OnReceivedAreaUpgrade) removes the furniture in `deletes`, sets the area to level_id, takes
@@ -1077,9 +1244,16 @@ def areas(client) -> dict:
 def patch_info(client, body: bytes) -> bytes:
     """The login HomeInfoS2C with this player's room levels and comfort rewards."""
     d = entry(client)
-    if not any(k in d for k in ("areas", "comfort_next", "comfort_rewarded", "level", "expansion")):
+    if not any(k in d for k in ("areas", "comfort_next", "comfort_rewarded", "level", "expansion", "furn")):
         return body
     info = P.HomeInfoS2C.FromString(body)
+    if "furn" in d:  # this player's placed furniture (0x2304)
+        d.pop("furn_backup", None)  # an editing left open by a disconnect counts as saved
+        del info.furnitures_scene[:]
+        for sid, pieces in sorted(d["furn"]["scenes"].items(), key=lambda x: int(x[0])):
+            sc = info.furnitures_scene.add(scene_id=int(sid))
+            for raw in pieces.values():
+                sc.furnitures.append(P.HomeFurniture.FromString(bytes.fromhex(raw)))
     if "level" in d:  # base level and comfort after a base level up
         info.base_info.level = d["level"]
         info.base_info.comfort.total = d["comfort"]
@@ -1128,4 +1302,5 @@ HANDLERS = {MSG_REFRESH: handle_refresh, MSG_COMFORT: handle_comfort_reward, MSG
             MSG_LAND_WEED: handle_land_weed, MSG_REPAIR: handle_repair, MSG_ORDER: handle_order,
             MSG_WEEK_REWARD: handle_week_reward,
             MSG_AREA_UP: handle_area_level_up, MSG_LEVEL_UP: handle_home_level_up,
-            MSG_EXPAND: handle_outdoor_expand, MSG_PLAN: handle_plan}
+            MSG_EXPAND: handle_outdoor_expand, MSG_PLAN: handle_plan,
+            MSG_FURN_EDIT: handle_furniture_edit, MSG_FURN_FINISH: handle_furniture_finish}
