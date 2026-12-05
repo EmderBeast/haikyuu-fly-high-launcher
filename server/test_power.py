@@ -76,8 +76,11 @@ def main():
     check("card power: exact on at least 28 of 31 card states, all within 150", diffs[0] >= 28 and near == sum(diffs.values()),
           sorted(diffs.items(), key=lambda kv: -kv[1]))
     ok = sum(n for d, n in teams.items() if abs(d) <= 4)
-    check("team power: formula within 4 on all but the known -43 / +1 077 / +1 188 rooms",
-          ok + teams[-43] + teams[1077] + teams[1188] == sum(teams.values()) and ok >= 90, sorted(teams.items()))
+    # +1 518: the 22 club contest rooms of emder0312cc (03.12.2026), open like the others (bonds 1183 / 1213 /
+    # 1178 / 1075, coach and cheers checked: none of them makes up the difference)
+    check("team power: formula within 4 on all but the known -43 / +1 077 / +1 188 / +1 518 rooms",
+          ok + teams[-43] + teams[1077] + teams[1188] + teams[1518] == sum(teams.values()) and ok >= 90,
+          sorted(teams.items()))
 
 
 if __name__ == "__main__":

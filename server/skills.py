@@ -77,6 +77,8 @@ PRE_CRIT = True  # GetPreCrit triggers (see Battle.event_of)
 SELF_RATIO = True  # ArgsType 3 on its own property: of the buffed value (see Battle._buff_value)
 ARGS9_POWER_SNAP = True  # ArgsType 9 power buffs: stacks counted when given (see _buff_value)
 BUFFCOUNT_TP2 = True  # see Battle.event_of
+TAG_CD_CUT_ONLY = True  # see Battle._passes
+END_COUNT_CHECK = True  # see Battle.rally_end
 RATIO_PER_TOUCH = True  # ...worked out once per touch, as Garena gives it again after every touch
 ARGS4 = True  # see Battle._buff_value
 GROUP_HOME = True  # TeamSpecificGroup reads the home team's specialty (see _value)
@@ -269,6 +271,11 @@ class Buff:
     snap: int | None = None  # ArgsType 10: stacks of the counted buff when this buff was given
     wide: bool = False  # given to a group (team, row, ...), not just to the caster himself
     fixed: float | None = None  # TA buffs: the value of one stack, worked out when the buff was given
+
+
+def _count_tp7(skill: dict) -> bool:
+    keys = {t.get("Key") for t in skill.get("Trigger") or []}
+    return bool(keys) and keys <= {"TeamBuffNumber", "BuffNumber"} and _num(skill.get("TimePoint")) == 7
 
 
 def _own_touch_only(skill: dict) -> bool:
@@ -1432,6 +1439,12 @@ class Battle:
             return not (int(value) & ref) if ref else not value
         return False
 
+    def _tag_base_cd(self, owner: int, tag: int) -> int:
+        """Longest base cooldown (CDValue) of the owner's action skills with that tag, -1 without one."""
+        mine = [max(_flat(sk.get("CDValue")) or [0]) for sk, _ in self.skills.get(owner, [])
+                if _stag(sk) == tag and _num(sk.get("Type")) & DRIVING]
+        return max(mine) if mine else -1
+
     def _passes(self, skill: dict, owner: int, ctx: Ctx) -> bool:
         for t in skill.get("Trigger") or []:
             try:
@@ -1444,6 +1457,12 @@ class Battle:
             except KeyError:
                 return False
             if not self._cmp(v, t.get("Cmp", "IF"), _num(t.get("Value"))):
+                return False
+            if (TAG_CD_CUT_ONLY and t["Key"] == "GetMyUniqueSkillTagCD" and t.get("Cmp") == "L"
+                    and self._tag_base_cd(owner, _num(t.get("Args"))) <= _num(t.get("Value"))):
+                # "under 8 after the cut": Garena gives 5702's +15 % (57021141) only to players whose tag-2 skill
+                # was over 8 before (and got the -4): 5701 (10), the 12s - never 5104 (8) or 5802 (6), who hold
+                # the lent skill too (Garena 0 times, we 9 / 60)
                 return False
         return True
 
@@ -1771,7 +1790,7 @@ class Battle:
             return "after"
         return "after" if tp in (4, 5, 6, 8, 9) else "touch"
 
-    def fire(self, ctx: Ctx, owners=None, only=None):
+    def fire(self, ctx: Ctx, owners=None, only=None, strict=False):
         """Check every passive skill that belongs to this event, for all owners (default: everyone);
         only: a test a skill must pass to be checked (e.g. the property checks of a second start pass)."""
         rows = []
@@ -1787,7 +1806,7 @@ class Battle:
                 rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, None))
             if GRANTED:
                 for skill, lv, armed in self._granted(pid):
-                    if self._event_at(skill, ctx) == ctx.event:
+                    if self._event_at(skill, ctx) == ctx.event and (not strict or only(skill)):
                         rows.append((_num(skill.get("TriggerOrder"), 0), pid, skill, lv, armed))
         if TP_ORDER:  # the game checks one TimePoint after the other (2 before 3): a marker that a
             # TimePoint 3 skill puts on at this touch is not used up by a TimePoint 2 skill of the same
@@ -2062,6 +2081,12 @@ class Battle:
         # away (57023123 "at the end of each turn ... increases your players' ATK and DEF Technique")
         self._fresh = set() if FRESH_AT_END else None
         self.fire(Ctx("end", scorer=winner))
+        if END_COUNT_CHECK:
+            # buff-count checks (TimePoint 7) right after the rally-end skills, before the rally's buffs and lent
+            # skills run out: emder0312cc rally 0 - Aone's 52035211 put every boss player on 2 [Lock Down] at the
+            # rally end and Garena turned them into 5 [Resilient Block] in the same frame (52033181, lent for
+            # one rally); checked only at the next start, the lent skill was already gone
+            self.fire(Ctx("start"), only=_count_tp7, strict=True)
         fresh, self._fresh = self._fresh, None
         self.tick(T_RALLY, spare=fresh)
         self.tick(T_OWN_SCORE, team=winner, spare=fresh)
