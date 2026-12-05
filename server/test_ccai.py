@@ -84,7 +84,10 @@ live.libero[0] = 6
 live.subs_left[0] = 4
 live.rally_no = 2
 got = [(ids[a], ids[b]) for a, b in pol.substitutions()]
-check("substitutions after rally 1", got == [(5102, 5203), (1105, 1508), (5402, 5104)], str(got))
+check("substitutions after rally 1", got == [(1105, 1508), (5402, 5104)], str(got))
+live.rally_no = 4
+got = [(ids[a], ids[b]) for a, b in pol.substitutions()]
+check("Aone goes after rally 3", got == [(5102, 5203)], str(got))
 
 switch(True)
 other = room(1, P.FIGHT_TOKYO) if hasattr(P, "FIGHT_TOKYO") else None

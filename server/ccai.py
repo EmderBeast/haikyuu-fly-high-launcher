@@ -19,8 +19,8 @@ PLAN = {
     "scorer": 1105,  # rally 2: Tanaka takes the spike that can score (R4: +40 % Power for the team)
     "carry": 5701,  # every other spike: Korai
     "block": (5302, 5702),  # ready block ultimates: Kuroo before Hirugami
-    # (after rally, out, in)
-    "subs": ((1, 5203, 5102), (1, 1508, 1105), (1, 5104, 5402), (2, 1105, 5501)),
+    # (after rally, out, in); Aone stays on until rally 3 (account search 04.12.2026, sim +0.9 %)
+    "subs": ((3, 5203, 5102), (1, 1508, 1105), (1, 5104, 5402), (2, 1105, 5501)),
 }
 
 
