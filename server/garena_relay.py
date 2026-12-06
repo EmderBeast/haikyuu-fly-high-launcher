@@ -1,0 +1,782 @@
+"""Smart TCP relay for CC-KI on Garena.
+
+Sits between the game client and Garena's server (iptables DNAT keeps the redirect active,
+the launcher runs this instead of server.py). All packets are forwarded transparently except
+during a Club Contest match with CC-KI enabled: the relay reads the ultimate-skill windows
+from Garena's rally frames and replaces the client's own 0x030A choice with the AI's.
+
+The relay sends its own 0x030A/0x0309, which shifts the server's input counter (order) and
+stalls the client's countdown at 05:00 (captures/TIMER_BLEIBT_BEI_5_MINUTEN.md, Dizzy
+06.12.2026). This is intentional: with no time limit, all rallies play out until the score
+limit (bo_score). The client's own 0x030A is dropped and answered with a forged minimal
+response so it doesn't hang. After 2 minutes of client silence (TIME_GRACE) or time_end +
+STALL_BUDGET wall-clock seconds, the TimeKeeper sends 0x0304 TIME_END so the result counts.
+
+The Garena server IP is the original destination of the game's socket in the emulator (RELAY_ADB, RELAY_SERIAL:
+read over adb from /proc/net/tcp, each instance has its own server), else accounts/garena_host_<RELAY_PROXY_PORT>.json (this instance's proxy port), else
+from accounts/garena_host.json (last login of any instance), written by the proxy (patch/mitm_redirect.py) from the
+AuthUseRoleS2C response.
+
+Usage: python garena_relay.py [--listen PORT]
+       (normally started by the launcher as --run-garena-relay)
+"""
+import asyncio
+import base64
+import gzip
+import json
+import logging
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent / "proto_gen"))
+
+try:
+    import haikyuu_pb2 as P
+except ImportError:
+    import subprocess
+    subprocess.run([sys.executable, str(Path(__file__).parent / "build_proto.py")], check=True)
+    import haikyuu_pb2 as P
+
+import ccai
+
+logging.basicConfig(level=logging.DEBUG if os.environ.get("RELAY_DEBUG") else logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    handlers=[logging.StreamHandler(),
+                              logging.FileHandler(Path(__file__).parent / "server.log", encoding="utf-8")])
+log = logging.getLogger("garena-relay")
+
+HEADER = 8
+FLAG_ENCRYPT = 0x01
+FLAG_COMPRESS = 0x02
+LCG_A, LCG_B, LCG_MOD = 214003, 2531012, 2**32
+
+MSG_CREATE = 0x0302
+MSG_MATCH = 0x0303
+MSG_RESULT = 0x0304
+MSG_ULTIMATE = 0x030A
+MSG_MORALE = 0x030B
+MSG_SETTING = 0x030C
+MSG_FORMATION = 0x0309
+MSG_SERVE = 0x0307
+MSG_CLOSE = 0x0305
+FRAME_REPLIES = {
+    MSG_MATCH: P.PVPMatchDataS2C,
+    MSG_SERVE: P.PVPHandleServeS2C,
+    MSG_ULTIMATE: P.PVPUltimateSkillS2C,
+    MSG_MORALE: P.PVPMoraleSkillS2C,
+}
+
+CAPTURE_DIR = Path(__file__).parent.parent / "captures" / (
+    "private_relay" if os.environ.get("RELAY_TARGET") else "garena_relay")  # relay in front of our own server
+CAPTURE_SKIP = {0x0301, 0x1B07, 0x1002}  # heartbeat and chat/broadcasts (other players' names)
+
+
+def capture(direction, mid, flags, body):
+    """Local record of one decrypted packet (jsonl per day) for offline analysis; never leaves the PC."""
+    if mid in CAPTURE_SKIP:
+        return
+    try:
+        CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        rec = {"t": round(time.time(), 3), "d": direction, "mid": mid, "flags": flags,
+               "body": base64.b64encode(body).decode()}
+        with open(CAPTURE_DIR / time.strftime("%Y-%m-%d.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError as e:
+        log.error(f"  capture: {e}")
+
+
+PORT = int(os.environ.get("HFH_PORT", "10104"))
+HOST_FILE = Path(__file__).parent / "accounts" / "garena_host.json"
+
+SPIKE_GENERICS = {10201, 10301, 10401}
+BLOCK_GENERICS = {10501, 10601}
+
+
+def lcg_next(seed):
+    n = (seed * LCG_A + LCG_B) % LCG_MOD
+    return n, struct.pack("<I", n)
+
+
+def encrypt_data(data, sb):
+    out = bytearray(len(data))
+    prev = 0
+    for i in range(len(data)):
+        x = data[i] ^ sb[i % 4]
+        out[i] = (x + prev) & 0xFF
+        prev = out[i]
+    return bytes(out)
+
+
+def decrypt_data(data, sb):
+    out = bytearray(len(data))
+    prev = 0
+    for i in range(len(data)):
+        t = (data[i] - prev) & 0xFF
+        out[i] = sb[i % 4] ^ t
+        prev = data[i]
+    return bytes(out)
+
+
+def bcc(data):
+    v = 0
+    for b in data:
+        v ^= b
+    return v
+
+
+class Conn:
+    """One endpoint of the relay (client or Garena)."""
+
+    def __init__(self, reader, writer, name):
+        self.reader = reader
+        self.writer = writer
+        self.name = name
+        self.tx_seed = 0
+        self.rx_seed = 0
+
+    async def read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = await self.reader.read(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    async def read_seed(self):
+        hdr = await self.read_exact(HEADER)
+        if hdr is None:
+            return False
+        blen = struct.unpack("<I", hdr[:4])[0]
+        body = await self.read_exact(blen)
+        if body is None:
+            return False
+        self.tx_seed = struct.unpack(">I", body[1:5])[0]  # first field: client->server
+        self.rx_seed = struct.unpack(">I", body[5:9])[0]
+        log.info(f"  {self.name} seed rx=0x{self.rx_seed:08X} tx=0x{self.tx_seed:08X}")
+        return True
+
+    async def send_seed(self, enc, dec):
+        self.rx_seed = enc
+        self.tx_seed = dec
+        body = b"\x00" + struct.pack(">I", enc) + struct.pack(">I", dec)
+        hdr = struct.pack("<I", len(body)) + b"\x00\x00\x00\x00"
+        self.writer.write(hdr + body)
+        await self.writer.drain()
+
+    async def read_packet(self):
+        hdr = await self.read_exact(HEADER)
+        if hdr is None:
+            return None
+        blen = struct.unpack("<I", hdr[:4])[0]
+        raw = await self.read_exact(blen)
+        if raw is None:
+            return None
+        mid = (hdr[4] << 8) | hdr[5]
+        flags = hdr[6]
+        body = raw
+        if flags & FLAG_ENCRYPT:
+            self.rx_seed, sb = lcg_next(self.rx_seed)
+            body = decrypt_data(body, sb)
+        self.last_plain = body
+        if flags & FLAG_COMPRESS:
+            body = gzip.decompress(body)
+        return mid, flags, body
+
+    async def send(self, mid, body, flags=FLAG_ENCRYPT, compress=False):
+        if compress:
+            body = gzip.compress(body)
+            flags |= FLAG_COMPRESS
+        bc = bcc(body)
+        if flags & FLAG_ENCRYPT:
+            self.tx_seed, sb = lcg_next(self.tx_seed)
+            body = encrypt_data(body, sb)
+        hdr = struct.pack("<I", len(body)) + bytes([(mid >> 8) & 0xFF, mid & 0xFF, flags, bc])
+        self.writer.write(hdr + body)
+        await self.writer.drain()
+
+    async def forward(self, mid, flags, body, plain=None):
+        if plain is not None:
+            body = plain
+        elif flags & FLAG_COMPRESS:
+            body = gzip.compress(body)
+        bc = bcc(body)
+        raw = body
+        if flags & FLAG_ENCRYPT:
+            self.tx_seed, sb = lcg_next(self.tx_seed)
+            raw = encrypt_data(body, sb)
+        hdr = struct.pack("<I", len(raw)) + bytes([(mid >> 8) & 0xFF, mid & 0xFF, flags, bc])
+        self.writer.write(hdr + raw)
+        await self.writer.drain()
+
+    def close(self):
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+TIMER_SWITCH = "cc_timer.json"  # {"stop": true}: launcher "Timer: steht"
+
+
+def timer_stopped() -> bool:
+    try:
+        return json.loads((HOST_FILE.parent / TIMER_SWITCH).read_text(encoding="utf-8")).get("stop") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _hex_ip(h):
+    """IPv4 from a /proc/net/tcp(6) address (little-endian hex; IPv6 entries as v4-mapped)."""
+    b = bytes.fromhex(h[-8:])
+    return ".".join(str(x) for x in reversed(b))
+
+
+def _public(ip):
+    a, b = (int(x) for x in ip.split(".")[:2])
+    return not (a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168))
+
+
+def emulator_target():
+    """The Garena server the game in this relay's instance actually wanted (RELAY_ADB + RELAY_SERIAL).
+
+    The iptables DNAT in the emulator only changes the packets: the game's own socket in /proc/net/tcp keeps the
+    original destination. Each instance gets its own Garena server, and the proxy cannot read the IP any more
+    (HTTPS is passed through), so this is the per-instance source. None if adb is not set or nothing is found."""
+    adb, serial = os.environ.get("RELAY_ADB"), os.environ.get("RELAY_SERIAL")
+    if not adb or not serial:
+        return None
+    try:
+        out = subprocess.run([adb, "-s", serial, "shell", "cat /proc/net/tcp6 /proc/net/tcp"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 4 or f[3] not in ("01", "02") or ":" not in f[2]:  # established / connecting
+            continue
+        addr, port = f[2].rsplit(":", 1)
+        try:
+            ip = _hex_ip(addr)
+            if int(port, 16) == PORT and _public(ip):
+                return ip, PORT
+        except ValueError:
+            continue
+    return None
+
+
+def garena_host():
+    """Target of the relay: RELAY_TARGET=ip:port (e.g. the private server 127.0.0.1:10104) or Garena."""
+    target = os.environ.get("RELAY_TARGET")
+    if target:
+        ip, _, port = target.rpartition(":")
+        return ip, int(port)
+    found = emulator_target()
+    if found:
+        return found
+    # RELAY_PROXY_PORT: proxy port of this relay's instance -> its own IP file (patch/mitm_redirect.py host_file);
+    # several instances each get their own Garena server, the shared garena_host.json only has the last login
+    proxy = os.environ.get("RELAY_PROXY_PORT")
+    files = ([HOST_FILE.with_name(f"garena_host_{proxy}.json")] if proxy else []) + [HOST_FILE]
+    for path in files:
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            return d["ip"], d.get("port", PORT)
+        except Exception:
+            continue
+    return None, None
+
+
+def _is_defense(skills):
+    return any(s in BLOCK_GENERICS for _, s in skills)
+
+
+class MatchTracker:
+    """Tracks CC match state across the relay for one client session."""
+
+    def __init__(self):
+        self.active = False
+        self.conf = {}
+        self.pid = {}
+        self.session = 0
+        self.rally = 0
+        self.order = 0
+        self.subs_left = 4
+        self.window_handled = set()
+        self.relay_sent = set()  # (game_id, round_id, frame_index) where relay sent own 0x030A
+        self.relay_ult_pending = 0  # own 0x030A confirmations not yet received from Garena
+        self.relay_sub_pending = 0  # own 0x0309 confirmations not yet received
+        self.order_offset = 0  # how many extra inputs the relay sent; added to client's order before forwarding
+        self.specialty = None
+        self.plan = ccai.PLAN
+
+    def on_create(self, body):
+        try:
+            resp = P.PVPCreateS2C()
+            resp.ParseFromString(body[1:])
+            if resp.error:
+                return
+            info = resp.info
+            if info.room_args.pvp_type != P.FIGHT_ASSOC_BOSS:
+                self.active = False
+                return
+            # "Timer: steht" also needs the AI's choices; on our own server CC-KI stays off then, else the server
+            # plays the choices itself, shows no windows and the relay has nothing to answer
+            if not (ccai.enabled() or timer_stopped()):
+                self.active = False
+                return
+            self.active = True
+            self.session = info.session
+            self.rally = 0
+            self.order = 0
+            self.subs_left = 4
+            self.window_handled.clear()
+            self.relay_sent.clear()
+            self.relay_ult_pending = 0
+            self.relay_sub_pending = 0
+            self.conf = {}
+            for i, p in enumerate(info.home.formation.players):
+                if p.info.conf_id:
+                    self.conf[i] = p.info.conf_id
+            self.pid = {c: i for i, c in self.conf.items()}
+            self.specialty = ccai.opp_specialty()
+            self.plan = ccai.plan_for(self.specialty)
+            log.info(f"  RELAY CC match: session={self.session} lineup={self.conf} "
+                     f"opp={self.specialty or '?'} plan={'own' if self.plan is not ccai.PLAN else 'fixed'}")
+        except Exception as e:
+            log.error(f"  RELAY on_create: {e!r}")
+            self.active = False
+
+    def on_frames(self, mid, body):
+        """Parse a Garena reply that carries rally frames (0x0303/0x0307/0x030A/0x030B).
+        Returns (window, subs): window = (frame_index, game_id, round_id, choices) or None."""
+        if not self.active:
+            return None, []
+        try:
+            msg = FRAME_REPLIES[mid]()
+            msg.ParseFromString(body[1:])
+            if msg.order:
+                self.order = msg.order
+            subs = []
+            if mid == MSG_MATCH:
+                self.rally += 1
+                subs = self._subs()
+            return self._find_window(msg), subs
+        except Exception as e:
+            log.error(f"  RELAY on_frames 0x{mid:04X}: {e!r}")
+            return None, []
+
+    def _find_window(self, msg):
+        for raw in msg.frames:
+            try:
+                f = P.FrameData()
+                f.ParseFromString(raw)
+                if not f.skill_data or not f.skill_data.ultimate_skills:
+                    continue
+                skills = [(s.player_id, s.skill_id) for s in f.skill_data.ultimate_skills]
+                if not skills:
+                    continue
+                key = (self.rally, f.frame_index)
+                if key in self.window_handled:
+                    continue
+                self.window_handled.add(key)
+                choices = self._choose(skills)
+                if choices:
+                    return (f.frame_index, f.game_id, f.round_id, choices)
+            except Exception:
+                continue
+        return None
+
+    def _choose(self, offered):
+        plan = self.plan
+        if _is_defense(offered):
+            return self._choose_defense(offered, plan)
+        return self._choose_spike(offered, plan)
+
+    def _choose_spike(self, offered, plan):
+        pids = {p for p, _ in offered}
+        best = {}
+        for p, s in offered:
+            best[p] = max(s, best.get(p, 0))
+        targets = [
+            (plan["opening"], self.rally == 1),
+            (plan["scorer"], self.rally == 2),
+            (plan["carry"], True),
+        ]
+        for conf, cond in targets:
+            pid = self.pid.get(conf)
+            if cond and pid in pids:
+                return [(pid, best[pid])]
+        if best:
+            p = max(best, key=lambda p: (best[p], -p))
+            return [(p, best[p])]
+        return []
+
+    def _choose_defense(self, offered, plan):
+        best = {}
+        for p, s in offered:
+            best[p] = max(s, best.get(p, 0))
+        front = {p for p, s in offered if s in BLOCK_GENERICS or (s >= ccai.ULT and s not in SPIKE_GENERICS)}
+        if not front:
+            front = set(best.keys())
+        out = []
+        ready_front = [p for p in front if best.get(p, 0) >= ccai.ULT]
+        plan_order = [self.pid.get(c) for c in plan["block"]]
+        lead = next((p for p in plan_order if p in ready_front), None)
+        if lead is None and ready_front:
+            lead = ready_front[0]
+        if lead is None:
+            lead = next((p for p in plan_order if p in front and p in best), None)
+        if lead is None and front:
+            lead = next(iter(front))
+        if lead is not None and lead in best:
+            out.append((lead, best[lead]))
+        back_ults = [(p, s) for p, s in best.items() if p not in front and s >= ccai.ULT]
+        if back_ults:
+            out.append(max(back_ults, key=lambda x: x[1]))
+        return out
+
+    def _subs(self):
+        out = []
+        for after, off_conf, on_conf in self.plan["subs"]:
+            on_ = self.pid.get(on_conf)
+            off_ = self.pid.get(off_conf)
+            if after == self.rally - 1 and on_ is not None and off_ is not None and self.subs_left > 0:
+                out.append((on_, off_))
+                self.subs_left -= 1
+        return out
+
+    def on_result(self):
+        self.active = False
+
+    # C2S messages that carry an order field, mapped to how to access it
+    ORDER_MSGS = {
+        MSG_SERVE: ("base", P.PVPHandleServeC2S),
+        MSG_MATCH: ("order", P.PVPMatchDataC2S),
+        MSG_MORALE: ("base", P.PVPMoraleSkillC2S),
+        MSG_FORMATION: ("base", P.PVPFormationChangeC2S),
+    }
+
+    def adjust_order(self, mid, body):
+        """Add order_offset to a client message's order before forwarding to Garena.
+        Returns the adjusted body, or the original if no adjustment needed."""
+        if not self.order_offset or not self.active:
+            return body
+        spec = self.ORDER_MSGS.get(mid)
+        if not spec:
+            return body
+        style, cls = spec
+        try:
+            msg = cls.FromString(body[1:])
+            if style == "base" and msg.base.order:
+                msg.base.order += self.order_offset
+            elif style == "order" and msg.order:
+                msg.order += self.order_offset
+            else:
+                return body
+            adjusted = body[:1] + msg.SerializeToString()
+            log.info(f"  RELAY order fix 0x{mid:04X}: +{self.order_offset}")
+            return adjusted
+        except Exception:
+            return body
+
+    def forge_client_ult(self, mid, body):
+        """When the relay already sent its own 0x030A for a window, the client's 0x030A must be dropped (Garena
+        would reject it with error 1144). Instead a forged minimal response is sent back to the client so it
+        doesn't hang waiting. Returns the forged response body or None to forward the client's request normally."""
+        if not self.active or mid != MSG_ULTIMATE or not self.relay_sent:
+            return None
+        try:
+            req = P.PVPUltimateSkillC2S.FromString(body[1:])
+        except Exception:
+            return None
+        key = (req.base.game_id, req.base.round_id, req.base.frame_index)
+        near = [k for k in self.relay_sent if k[:2] == key[:2] and abs(k[2] - key[2]) <= 40]
+        if not near:
+            return None
+        best = max(near, key=lambda k: k[2])
+        self.relay_sent.discard(best)
+        for k in [k for k in self.relay_sent if k[:2] == key[:2] and k[2] <= key[2]]:
+            self.relay_sent.discard(k)
+        forge = P.PVPUltimateSkillS2C(session=self.session, order=req.base.order)
+        log.info(f"  RELAY forged 0x030A response for client's f{key[2]} (relay handled at f{best[2]})")
+        return b"\x00" + forge.SerializeToString()
+
+
+TIMED_ROOMS = {}  # session -> time_end (s) of timed rooms (club boss); kept across client reconnects
+TIME_GRACE = 120  # seconds without match input from the client before the relay sends TIME_END (2 min)
+STALL_BUDGET = 180  # hard wall-time buffer beyond time_end: if the match runs this much longer than the nominal
+# duration, the relay forces TIME_END even while the client is still active (timer-stall safety net,
+# Dizzy 06.12.2026: the client's countdown stopped at 05:00 and rallies ran for 900+ s)
+
+
+def load_timed_rooms():
+    """Timed rooms of today's capture, so a relay restart in the middle of a match still knows it."""
+    path = CAPTURE_DIR / f"{time.strftime('%Y-%m-%d')}.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        try:
+            rec = json.loads(line)
+            if rec.get("d") == "G" and rec.get("mid") == MSG_CREATE:
+                info = P.PVPCreateS2C.FromString(base64.b64decode(rec["body"])[1:]).info
+                if info.time_end and info.room_args.pvp_type == P.FIGHT_ASSOC_BOSS:
+                    TIMED_ROOMS[info.session] = info.time_end
+        except Exception:
+            continue
+
+
+class TimeKeeper:
+    """Ends timed matches (club boss) in the client's place.
+
+    A club contest match ends when its countdown runs out: the client then sends 0x0304 with type TIME_END
+    (captures/emder0312cc: about 300 s after the first rally) and Garena answers with the result that counts for
+    the club. Over the relay the client's countdown sometimes stays at 05:00 (seen on Dizzy 06.12.2026), the client
+    never sends 0x0304 and the score is lost. So the relay sends the TIME_END itself if the client is late."""
+
+    def __init__(self):
+        self.session = 0
+        self.first_start = 0
+        self.wall_start = 0.0
+        self.ended = False
+        self.serves = 0
+        self.ults = 0
+        self.last_client = 0.0
+
+    def on_create(self, body):
+        try:
+            resp = P.PVPCreateS2C.FromString(body[1:])
+            info = resp.info
+            if not resp.error and info.time_end and info.room_args.pvp_type == P.FIGHT_ASSOC_BOSS:
+                TIMED_ROOMS[info.session] = info.time_end
+                self._new(info.session)
+        except Exception as e:
+            log.error(f"  RELAY time on_create: {e!r}")
+
+    def _new(self, session):
+        self.session, self.first_start, self.wall_start, self.ended, self.serves, self.ults = \
+            session, 0, 0.0, False, 0, 0
+        self.last_client = time.time()
+
+    def on_match(self, body):
+        try:
+            msg = P.PVPMatchDataS2C.FromString(body[1:])
+        except Exception:
+            return
+        if msg.session not in TIMED_ROOMS:
+            return
+        if msg.session != self.session:  # reconnected into a running match
+            self._new(msg.session)
+        if not self.first_start and msg.start_time:
+            self.first_start = msg.start_time
+            self.wall_start = time.time()
+            log.info(f"  RELAY timed match {msg.session}: start {msg.start_time}, "
+                     f"ends after {TIMED_ROOMS[msg.session]} s")
+
+    def on_client(self, mid):
+        if mid >> 8 == 3 and mid != 0x0301:  # match input (0x0301 is the heartbeat)
+            self.last_client = time.time()
+        if mid == MSG_SERVE:
+            self.serves += 1
+        elif mid == MSG_ULTIMATE:
+            self.ults += 1
+        elif mid in (MSG_RESULT, MSG_CLOSE):
+            self.ended = True
+
+    def due(self, now):
+        if not self.first_start or self.ended:
+            return False
+        time_end = TIMED_ROOMS.get(self.session, 0)
+        if not time_end:
+            return False
+        # Client went quiet for TIME_GRACE seconds (the client's countdown is stuck and rallies ended)
+        if self.last_client and now - self.last_client >= TIME_GRACE:
+            log.info(f"  RELAY client silent for {now - self.last_client:.0f} s, sending TIME_END")
+            return True
+        # Wall-clock fallback removed (user request 06.12.2026): rely only on client silence (TIME_GRACE).
+        return False
+
+    def result_request(self):
+        self.ended = True
+        req = P.PVPResultC2S(session=self.session, type=P.PVP_RESULT_TIME_END,
+                             temp_args=P.PVPResultTempArgs(
+                                 home_serve_ball_num=self.serves, home_great_skill_num=self.ults,
+                                 home_hand_great_skill_num=self.ults, quick2_d_speed_n=1.0))
+        return b"\x00" + req.SerializeToString()
+
+
+async def relay_session(client_r, client_w):
+    peer = client_w.get_extra_info("peername")
+    log.info(f"[relay] client {peer}")
+
+    ip, port = await asyncio.to_thread(garena_host)  # may ask adb (emulator_target), keep the loop free
+    if ip is None:
+        log.error("[relay] no Garena host (accounts/garena_host.json missing)")
+        client_w.close()
+        return
+
+    try:
+        g_reader, g_writer = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)
+    except (OSError, asyncio.TimeoutError) as e:
+        log.error(f"[relay] Garena {ip}:{port} unreachable: {e}")
+        client_w.close()
+        return
+
+    garena = Conn(g_reader, g_writer, "garena")
+    client = Conn(client_r, client_w, "client")
+
+    if not await garena.read_seed():
+        log.error("[relay] no seed from Garena")
+        client.close()
+        garena.close()
+        return
+
+    enc = int.from_bytes(os.urandom(4), "big")
+    dec = int.from_bytes(os.urandom(4), "big")
+    await client.send_seed(enc, dec)
+    log.info(f"[relay] {peer} <-> {ip}:{port}")
+
+    tracker = MatchTracker()
+    timer = TimeKeeper()
+    done = asyncio.Event()
+
+    async def garena_to_client():
+        try:
+            while not done.is_set():
+                pkt = await garena.read_packet()
+                if pkt is None:
+                    break
+                mid, flags, body = pkt
+                log.debug(f"  G->C 0x{mid:04X} f={flags:02X} {len(body)}B {body[:32].hex()}")
+                capture("G", mid, flags, body)
+                plain = garena.last_plain
+                window, subs = None, []
+                if mid == MSG_CREATE:
+                    timer.on_create(body)
+                if mid == MSG_MATCH:
+                    timer.on_match(body)
+                if mid == MSG_CREATE:
+                    tracker.on_create(body)
+                elif mid in FRAME_REPLIES:
+                    window, subs = tracker.on_frames(mid, body)
+                elif mid == MSG_FORMATION and tracker.active:
+                    try:
+                        sr = P.PVPFormationChangeS2C()
+                        sr.ParseFromString(body[1:])
+                        if sr.order:
+                            tracker.order = sr.order
+                    except Exception:
+                        pass
+                elif mid == MSG_RESULT:
+                    tracker.on_result()
+                # Intercept Garena's confirmations of the relay's own requests (don't forward to client)
+                intercepted = False
+                if mid == MSG_ULTIMATE and tracker.active and tracker.relay_ult_pending > 0:
+                    tracker.relay_ult_pending -= 1
+                    intercepted = True
+                    log.debug(f"  RELAY intercepted own 0x030A confirmation ({tracker.relay_ult_pending} left)")
+                elif mid == MSG_FORMATION and tracker.active and tracker.relay_sub_pending > 0:
+                    tracker.relay_sub_pending -= 1
+                    intercepted = True
+                    log.debug(f"  RELAY intercepted own 0x0309 confirmation ({tracker.relay_sub_pending} left)")
+                if not intercepted:
+                    await client.forward(mid, flags, body, plain)
+                # The relay sends its own 0x030A/0x0309: this shifts the server's order counter and stalls the
+                # client's countdown at 05:00, but all rallies play out (no time limit). The client's own 0x030A
+                # is dropped and answered with a forged response so the match doesn't hang.
+                # The TimeKeeper sends 0x0304 TIME_END after 2 min of silence so the result counts.
+                if window:
+                    fi, gid, rid, choices = window
+                    ult_msg = P.PVPUltimateSkillC2S(
+                        values=[P.SkillInput(player_id=p, skill_id=s) for p, s in choices],
+                        base=P.MatchInputBase(game_id=gid, round_id=rid, frame_index=fi,
+                                              session=tracker.session, order=tracker.order))
+                    await garena.send(MSG_ULTIMATE, b"\x00" + ult_msg.SerializeToString())
+                    tracker.relay_ult_pending += 1
+                    tracker.order_offset += 1
+                    tracker.relay_sent.add((gid, rid, fi))
+                    log.info(f"  RELAY ult: {choices} at f{fi} (from 0x{mid:04X}) offset={tracker.order_offset}")
+                for on, off in subs:
+                    sub_msg = P.PVPFormationChangeC2S(
+                        subs=P.Substitution(on_stage=[on], off_stage=[off]),
+                        base=P.MatchInputBase(session=tracker.session, order=tracker.order))
+                    await garena.send(MSG_FORMATION, b"\x00" + sub_msg.SerializeToString())
+                    tracker.relay_sub_pending += 1
+                    tracker.order_offset += 1
+                    log.info(f"  RELAY sub: {off} -> {on} offset={tracker.order_offset}")
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            done.set()
+
+    async def client_to_garena():
+        try:
+            while not done.is_set():
+                pkt = await client.read_packet()
+                if pkt is None:
+                    break
+                mid, flags, body = pkt
+                log.debug(f"  C->G 0x{mid:04X} f={flags:02X} {len(body)}B {body[:32].hex()}")
+                capture("C", mid, flags, body)
+                timer.on_client(mid)
+                forged = tracker.forge_client_ult(mid, body)
+                if forged is not None:
+                    await client.send(MSG_ULTIMATE, forged)
+                    continue
+                adjusted = tracker.adjust_order(mid, body)
+                plain = client.last_plain if adjusted is body else None
+                await garena.forward(mid, flags, adjusted, plain)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            done.set()
+
+    async def watch_time():
+        try:
+            while not done.is_set():
+                await asyncio.sleep(2)
+                now = time.time()
+                if timer.due(now):
+                    elapsed = now - timer.wall_start if timer.wall_start else 0
+                    body = timer.result_request()
+                    capture("R", MSG_RESULT, FLAG_ENCRYPT, body)
+                    await garena.send(MSG_RESULT, body)
+                    log.info(f"  RELAY sent 0x0304 TIME_END for match {timer.session} "
+                             f"(wall {elapsed:.0f} s, serves {timer.serves}, ults {timer.ults})")
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+
+    try:
+        await asyncio.gather(garena_to_client(), client_to_garena(), watch_time())
+    finally:
+        client.close()
+        garena.close()
+        log.info(f"[relay] {peer} done")
+
+
+async def serve(listen=PORT):
+    server = await asyncio.start_server(relay_session, "0.0.0.0", listen)
+    load_timed_rooms()
+    log.info(f"[relay] listening on 0.0.0.0:{listen} ({len(TIMED_ROOMS)} timed rooms from today's capture)")
+    async with server:
+        await server.serve_forever()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    listen = PORT
+    if "--listen" in argv:
+        i = argv.index("--listen")
+        listen = int(argv[i + 1])
+        del argv[i:i + 2]
+    asyncio.run(serve(listen))
+
+
+if __name__ == "__main__":
+    main()

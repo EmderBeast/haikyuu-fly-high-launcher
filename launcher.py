@@ -7,7 +7,7 @@ Garena) and starts the game.
 
 Runs as a plain script (python launcher.py) or as the PyInstaller build
 HFH-Launcher.exe. The same program also acts as the server / proxy child
-process (--run-server / --run-mitm / --run-relay), so the .exe needs no installed Python.
+process (--run-server / --run-mitm / --run-relay / --run-garena-relay), so the .exe needs no installed Python.
 
 Server address (settings "server", field in the window): empty = the local server from the
 package; "host[:port]" = a shared multiplayer server. Then the launcher runs a relay
@@ -30,7 +30,8 @@ import launcher_i18n as i18n
 
 IN_GAME_PORT = 10104  # the port the game connects to (redirected inside the emulator)
 GAME_PORT = int(os.environ.get("HFH_PORT") or IN_GAME_PORT)  # our server; tests: HFH_PORT=10105
-PROXY_PORT = 8082
+PROXY_PORT = int(os.environ.get("HFH_PROXY_PORT") or 8082)  # per instance: its own Garena IP file (mitm_redirect)
+BACKEND_PORT = GAME_PORT + 6  # private server behind the relay while "Timer: steht" (relay on GAME_PORT)
 GAME_PACKAGE = "com.garena.game.haikyu"
 GAME_ACTIVITY = f"{GAME_PACKAGE}/.icon_2_Activity"
 IPTABLES_RULE = (f"OUTPUT -p tcp --dport {IN_GAME_PORT} "
@@ -110,6 +111,13 @@ def run_relay(base: Path, args: list):
     sys.path.insert(0, str(base / "server"))
     import relay
     relay.main(args)
+
+
+def run_garena_relay(base: Path, args: list | None = None):
+    os.chdir(base / "server")
+    sys.path.insert(0, str(base / "server"))
+    import garena_relay
+    garena_relay.main(args or [])
 
 
 def child_cmd(*args):
@@ -275,6 +283,8 @@ class Launcher:
         self.ld = None
         self.serial = None
         self.server_proc = None
+        self.backend_proc = None  # private server behind the relay ("Timer: steht")
+        self.ccauto_proc = None
         self.mitm_proc = None
         self.busy = threading.Lock()
         self.closing = False
@@ -342,7 +352,15 @@ class Launcher:
         # CC-KI: the private server plays the club contest choices itself (server/ccai.py, read per match)
         self.ccai_btn = tk.Button(mode_frame, text="CC-KI: aus", bg="#0f3460", activebackground="#1a5276",
                                   command=self.ccai_clicked, **btn)
-        self.ccai_btn.pack(pady=(0, 10))
+        self.ccai_btn.pack(pady=(0, 4))
+        # CC-Auto: the relay picks the team, starts club boss matches and plays them until stopped
+        self.ccauto_btn = tk.Button(mode_frame, text="CC-Auto: Start", bg="#0f3460", activebackground="#1a5276",
+                                    command=self.ccauto_clicked, **btn)
+        self.ccauto_btn.pack(pady=(0, 4))
+        # club boss countdown: runs normally or stays at 05:00 (relay sends the AI's choices as own requests)
+        self.timer_btn = tk.Button(mode_frame, text="Timer: läuft", bg="#0f3460", activebackground="#1a5276",
+                                   command=self.timer_clicked, **btn)
+        self.timer_btn.pack(pady=(0, 10))
 
         # emulator choice
         emu_row = tk.Frame(self.root, bg=BG)
@@ -575,6 +593,9 @@ class Launcher:
         elif self.admin_shown:
             self.admin_btn.pack_forget()
             self.admin_shown = False
+        if self.ccauto_proc and self.ccauto_proc.poll() is not None:  # the run ended by itself
+            self.ccauto_proc = None
+        self.show_ccai()
         self.root.after(2000, self.poll_admin)
 
     def ccai_file(self) -> Path:
@@ -587,14 +608,118 @@ class Launcher:
             return False
 
     def ccai_usable(self) -> bool:
-        """Only on the own private server: Garena's and other people's servers never play for the user."""
-        return self.settings["mode"] == "private" and not self.remote()
+        """Private server or Garena (via relay); not on other people's servers."""
+        return not self.remote()
 
     def show_ccai(self):
         usable, on = self.ccai_usable(), self.ccai_on()
-        text = "CC-KI: an" if on and usable else "CC-KI: aus" if usable else "CC-KI: nur privat"
+        text = "CC-KI: an" if on and usable else "CC-KI: aus" if usable else "CC-KI: nur lokal"
         self.ccai_btn.configure(text=i18n.tr(text), state="normal" if usable else "disabled",
                                 bg="#2e7d32" if on and usable else "#0f3460")
+        garena = usable and self.settings["mode"] == "garena"
+        running = garena and self.ccauto_on()
+        self.ccauto_btn.configure(text=i18n.tr("CC-Auto: Stop" if running else "CC-Auto: Start"),
+                                  state="normal" if garena else "disabled",
+                                  bg="#b03a2e" if running else "#0f3460")
+
+        stopped = self.timer_stopped()
+        self.timer_btn.configure(text=i18n.tr("Timer: steht" if stopped else "Timer: läuft"),
+                                 state="normal" if usable else "disabled",
+                                 bg="#b03a2e" if stopped else "#0f3460")
+
+    def timer_file(self) -> Path:
+        return self.base / "server" / "accounts" / "cc_timer.json"  # server/garena_relay.py TIMER_SWITCH
+
+    def timer_stopped(self) -> bool:
+        try:
+            return json.loads(self.timer_file().read_text(encoding="utf-8")).get("stop") is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def timer_clicked(self):
+        if not self.ccai_usable():
+            return
+        stop = not self.timer_stopped()
+        try:
+            self.timer_file().parent.mkdir(parents=True, exist_ok=True)
+            self.timer_file().write_text(json.dumps({"stop": stop}), encoding="utf-8")
+        except OSError as e:
+            self.log(f"Timer: {e}")
+            return
+        # the relay plays the AI's choices itself while the timer is stopped (server/garena_relay.py); CC-KI on the
+        # private server would play them inside the server and show the client no windows
+        self.log("Timer: steht ab dem nächsten Fenster (Club Contest, über das Relay)." if stop
+                 else "Timer: läuft wieder normal ab dem nächsten Match.")
+        if stop and self.ccai_on() and self.settings["mode"] != "garena":
+            self.log("Hinweis: Mit CC-KI an spielt der Server die Wahlen selbst und zeigt keine Fenster – "
+                     "für den stehenden Timer CC-KI ausschalten.")
+        self.show_ccai()
+        if self.settings["mode"] != "garena" and not self.remote():
+            self.job(self.switch_server_job)  # the relay goes in front of the server, or away again
+
+    def ccauto_file(self) -> Path:
+        return self.base / "server" / "accounts" / "cc_auto.json"  # server/ccai.py AUTO_SWITCH
+
+    def ccauto_on(self) -> bool:
+        try:
+            return json.loads(self.ccauto_file().read_text(encoding="utf-8")).get("on") is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def ccauto_clicked(self):
+        if not self.ccai_usable() or self.settings["mode"] != "garena":
+            return
+        on = not self.ccauto_on()
+        try:
+            self.ccauto_file().parent.mkdir(parents=True, exist_ok=True)
+            self.ccauto_file().write_text(json.dumps({"on": on}), encoding="utf-8")
+        except OSError as e:
+            self.log(f"CC-Auto: {e}")
+            return
+        if on and not self.ccai_on():
+            self.ccai_clicked()  # the relay has to run
+        if on:
+            self.start_ccauto()
+        else:
+            self.job(self.stop_ccauto)
+        self.log("CC-Auto gestartet: Team aufstellen, Club-Contest-Runden spielen und neu starten." if on
+                 else "CC-Auto gestoppt: KI hört sofort auf, das laufende Match spielst du selbst weiter.")
+        self.show_ccai()
+
+    def bot_dir(self) -> Path:
+        """The HFH-Bot (screen reading and tapping, own Python environment with the text recognition)."""
+        return Path(self.settings.get("hfh_bot") or Path.home() / "Downloads" / "HFH-Bot" / "HFH-Bot")
+
+    def start_ccauto(self):
+        """server/ccauto.py in the HFH-Bot's Python: navigates the menus, the relay plays the matches."""
+        if self.ccauto_proc and self.ccauto_proc.poll() is None:
+            return
+        py = self.bot_dir() / ".venv" / "Scripts" / "python.exe"
+        if not py.exists() or not self.serial:
+            self.log(f"CC-Auto: HFH-Bot nicht gefunden ({py})" if not py.exists()
+                     else "CC-Auto: kein Emulator verbunden.")
+            try:
+                self.ccauto_file().write_text(json.dumps({"on": False}), encoding="utf-8")
+            except OSError:
+                pass
+            return
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        self.ccauto_proc = subprocess.Popen(
+            [str(py), str(self.base / "server" / "ccauto.py"), "--serial", self.serial, "--bot", str(self.bot_dir())],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=str(self.bot_dir()),
+            creationflags=NO_WINDOW)
+        threading.Thread(target=self.stream, args=(self.ccauto_proc, "CC-Auto"), daemon=True).start()
+
+    def stop_ccauto(self):
+        """The run stops by itself once cc_auto.json is off; after 20 s it is ended."""
+        proc = self.ccauto_proc
+        for _ in range(40):
+            if not proc or proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        self.stop_proc(proc)
+        self.ccauto_proc = None
+        self.ui(self.show_ccai)
 
     def ccai_clicked(self):
         if not self.ccai_usable():
@@ -606,9 +731,34 @@ class Launcher:
         except OSError as e:
             self.log(f"CC-KI: {e}")
             return
+        if self.settings["mode"] == "garena":
+            self.log("CC-KI an: Garena-Relay wird gestartet." if on
+                     else "CC-KI aus: Relay wird gestoppt, Spiel verbindet direkt mit Garena.")
+            self.show_ccai()
+            self.job(self._ccai_garena_switch)
+            return
         self.log("CC-KI an: gilt ab dem nächsten Club-Contest-Match, auf allen verbundenen Emulatoren." if on
                  else "CC-KI aus: gilt ab dem nächsten Club-Contest-Match.")
         self.show_ccai()
+
+    def _ccai_garena_switch(self):
+        """Stop/start the server process and update iptables when CC-KI is toggled in garena mode."""
+        self.stop_server()
+        self.server_proc = None
+        for _ in range(20):
+            if not port_in_use(GAME_PORT):
+                break
+            time.sleep(0.25)
+        self.start_processes()
+        if self.ld is not None and self.serial is not None:
+            if not self.setup_network():
+                return
+            if self.ccai_on():
+                self.set_redirect("private")
+            else:
+                self.set_redirect("garena")
+            if self.game_running():
+                self.start_game(restart=True)
 
     def open_admin(self):
         if self.admin_window and self.admin_window.win.winfo_exists():
@@ -643,7 +793,7 @@ class Launcher:
 
     def switch_server_job(self):
         """Replace our server/relay process and restart the game so it connects anew."""
-        self.stop_proc(self.server_proc)
+        self.stop_server()
         self.server_proc = None
         for _ in range(20):  # wait until our process released the port
             if not port_in_use(GAME_PORT):
@@ -652,6 +802,39 @@ class Launcher:
         self.start_processes()
         if self.ld is not None and self.serial is not None and self.game_running():
             self.start_game(restart=True)
+
+    def start_timer_relay(self, env: dict):
+        """Private server with "Timer: steht": the server on BACKEND_PORT, the Garena relay in front of it on the
+        game port (server/garena_relay.py RELAY_TARGET); the relay sends the AI's choices as own requests."""
+        if port_in_use(BACKEND_PORT):
+            self.log(f"Timer: Port {BACKEND_PORT} ist schon belegt – nutze den laufenden Server dahinter.")
+        else:
+            self.backend_proc = subprocess.Popen(
+                child_cmd("--run-server", "--base", str(self.base)),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(env, HFH_PORT=str(BACKEND_PORT)),
+                creationflags=NO_WINDOW)
+            threading.Thread(target=self.stream, args=(self.backend_proc, "Server"), daemon=True).start()
+            if not self.wait_port(BACKEND_PORT, self.backend_proc, 60):
+                self.set_status("server", "Fehler", BAD)
+                self.log("Game-Server ist nicht gestartet (siehe Log).")
+                return
+        self.server_proc = subprocess.Popen(
+            child_cmd("--run-garena-relay", "--listen", str(GAME_PORT), "--base", str(self.base)),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=dict(env, RELAY_TARGET=f"127.0.0.1:{BACKEND_PORT}"), creationflags=NO_WINDOW)
+        threading.Thread(target=self.stream, args=(self.server_proc, "Timer-Relay"), daemon=True).start()
+        if self.wait_port(GAME_PORT, self.server_proc, 15):
+            self.set_status("server", f"läuft (Timer steht, Port {BACKEND_PORT})", OK)
+            self.log(f"Game-Server mit Timer-Relay gestartet (Mitschnitt: captures/private_relay).")
+        else:
+            self.set_status("server", "Relay-Fehler", BAD)
+            self.log("Timer-Relay ist nicht gestartet (siehe Log).")
+
+    def stop_server(self):
+        """Our server/relay process, and behind the relay the private server of "Timer: steht"."""
+        self.stop_proc(self.server_proc)
+        self.stop_proc(self.backend_proc)
+        self.backend_proc = None
 
     @staticmethod
     def stop_proc(proc):
@@ -703,7 +886,7 @@ class Launcher:
         """Replace our server (local only) and proxy, then restart the game."""
         self.stop_proc(self.mitm_proc)
         self.mitm_proc = None
-        self.stop_proc(self.server_proc)  # own server, or the relay (online: JP is another port)
+        self.stop_server()  # own server, or the relay (online: JP is another port)
         self.server_proc = None
         for _ in range(20):
             if not port_in_use(PROXY_PORT) and not port_in_use(GAME_PORT):
@@ -742,6 +925,23 @@ class Launcher:
             self.log(f"Port {GAME_PORT} ist schon belegt – nutze den laufenden Server."
                      + (" Für den Online-Server zuerst den anderen Server beenden." if remote else ""))
             self.set_status("server", "läuft (extern)", WARN if remote else OK)
+        elif self.settings["mode"] == "garena" and self.ccai_on():
+            self.server_proc = subprocess.Popen(
+                child_cmd("--run-garena-relay", "--base", str(self.base)),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(env, RELAY_PROXY_PORT=str(PROXY_PORT),
+                         **({"RELAY_ADB": str(self.ld.adb_exe), "RELAY_SERIAL": self.serial}
+                            if self.ld is not None and self.serial else {})),
+                creationflags=NO_WINDOW)
+            threading.Thread(target=self.stream, args=(self.server_proc, "Garena-Relay"),
+                             daemon=True).start()
+            if self.wait_port(GAME_PORT, self.server_proc, 15):
+                self.set_status("server", "CC-KI Relay", OK)
+                self.log("Garena-Relay gestartet (CC-KI).")
+            else:
+                self.set_status("server", "Relay-Fehler", BAD)
+                self.log("Garena-Relay ist nicht gestartet (siehe Log).")
+        elif not remote and self.settings["mode"] != "garena" and self.timer_stopped():
+            self.start_timer_relay(env)
         elif remote:
             host, port = remote
             if self.settings.get("edition") == "jp":  # online: the JP server runs on the next port
@@ -1052,11 +1252,12 @@ class Launcher:
         return "garena"
 
     def set_redirect(self, mode):
-        """Add (private) or remove (garena) the iptables redirect. Returns True if changed."""
+        """Add (private/garena+CC-KI) or remove (garena) the iptables redirect. Returns True if changed."""
         before = self.emulator_mode()
-        if mode == "private":
+        need_dnat = mode == "private" or (mode == "garena" and self.ccai_on())
+        if need_dnat:
             if before != "private":
-                self.remove_redirects()  # a rule to another port would win
+                self.remove_redirects()
                 ok, out = self.su(f"iptables -t nat -A {IPTABLES_RULE}")
                 if not ok:
                     self.log(f"iptables fehlgeschlagen: {out}")
@@ -1064,8 +1265,10 @@ class Launcher:
             self.remove_redirects()
         after = self.emulator_mode()
         self.show_mode(after)
-        if after == mode:
+        expected = "private" if need_dnat else "garena"
+        if after == expected:
             self.log("Umleitung auf den Private Server aktiv." if mode == "private"
+                     else "CC-KI-Relay aktiv – Umleitung bleibt." if need_dnat
                      else "Umleitung entfernt – das Spiel verbindet sich mit Garena.")
         return before != after
 
@@ -1108,6 +1311,14 @@ class Launcher:
     def apply_mode_job(self):
         if self.ld is None or self.serial is None:
             return self.full_start()
+        if self.ccai_on():
+            self.stop_server()
+            self.server_proc = None
+            for _ in range(20):
+                if not port_in_use(GAME_PORT):
+                    break
+                time.sleep(0.25)
+            self.start_processes()
         if not self.setup_network():
             return
         self.set_redirect(self.settings["mode"])
@@ -1122,7 +1333,12 @@ class Launcher:
 
     def on_close(self):
         self.closing = True
-        for proc in (self.mitm_proc, self.server_proc):
+        if self.ccauto_proc:
+            try:
+                self.ccauto_file().write_text(json.dumps({"on": False}), encoding="utf-8")
+            except OSError:
+                pass
+        for proc in (self.mitm_proc, self.server_proc, self.backend_proc, self.ccauto_proc):
             self.stop_proc(proc)
         if self.mitm_proc and self.ld and self.serial:
             # without our proxy a leftover proxy setting cuts the emulator off the internet
@@ -1318,7 +1534,7 @@ class Launcher:
                 self.log(f"{path.name} enthält keine Spielstände.")
                 return
             self.make_backup("vor dem Wiederherstellen")
-            self.stop_proc(self.server_proc)  # the server must not save over the restored files
+            self.stop_server()  # the server must not save over the restored files
             self.server_proc = None
             for _ in range(20):
                 if not port_in_use(GAME_PORT):
@@ -1369,7 +1585,7 @@ def admin_unlocked(base: Path) -> dict:
 
 def main():
     argv = sys.argv[1:]
-    if argv[:1] in (["--run-mitm"], ["--run-server"], ["--run-relay"]):
+    if argv[:1] in (["--run-mitm"], ["--run-server"], ["--run-relay"], ["--run-garena-relay"]):
         # windowed .exe children have no console streams unless the parent piped them
         for name in ("stdout", "stderr"):
             if getattr(sys, name) is None:
@@ -1385,6 +1601,12 @@ def main():
             i = rest.index("--base")
             del rest[i:i + 2]
         return run_relay(base, rest)
+    if argv[:1] == ["--run-garena-relay"]:
+        rest = argv[1:]
+        if "--base" in rest:
+            i = rest.index("--base")
+            del rest[i:i + 2]
+        return run_garena_relay(base, rest)
     Launcher(base).run()
 
 

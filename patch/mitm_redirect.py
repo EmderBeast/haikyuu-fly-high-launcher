@@ -23,15 +23,18 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import urllib.request
 from pathlib import Path
 from urllib.parse import unquote
 
-from mitmproxy import http
+from mitmproxy import http, tls
 
 PRIVATE_SERVER_IP = "127.0.0.1"
 OLD_SERVER_IPS = ["43.130.174.32"]
+GARENA_HOST_FILE = Path(__file__).resolve().parent.parent / "server" / "accounts" / "garena_host.json"
+_IP_RE = re.compile(rb"(?<!\d)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?!\d)")
 CDN_HOSTS = ["dl-hiq.garena.com"]
 CDN_CACHE = Path(os.environ.get("HFH_CDN_CACHE") or Path(__file__).parent / "cdn-cache")
 LOCKS: dict[Path, asyncio.Lock] = {}  # one download per file, parallel requests wait for it
@@ -40,6 +43,10 @@ EXPECTED: dict[str, str] = {}  # md5 per bundle from the CDN's bundles.list ("Bu
 SETTINGS = Path(os.environ.get("HFH_SETTINGS") or
                 Path(os.environ.get("LOCALAPPDATA", Path.home())) / "HFH-Launcher" / "settings.json")
 _cache = {"mtime": None, "mode": "private"}
+
+
+def tls_clienthello(data: tls.ClientHelloData) -> None:
+    data.ignore_connection = True
 
 
 def mode() -> str:
@@ -153,9 +160,12 @@ def response(flow: http.HTTPFlow) -> None:
             pass
         _fix_list(flow)
 
+    content_type = flow.response.headers.get("content-type", "")
+    if ("garena" in host or "hiq" in host) and ("json" in content_type or "protobuf" in content_type):
+        _save_garena_ip(flow.response.content, url, _proxy_port(flow))
+
     if mode() != "private":
         return
-    content_type = flow.response.headers.get("content-type", "")
     if "json" not in content_type and "protobuf" not in content_type:
         return
 
@@ -169,3 +179,42 @@ def response(flow: http.HTTPFlow) -> None:
             flow.response.content = flow.response.content.replace(
                 raw, PRIVATE_SERVER_IP.encode().ljust(len(raw), b"\x00"))
         print(f"[HFH] Server-IP in {url} -> {PRIVATE_SERVER_IP}")
+
+
+def _proxy_port(flow: http.HTTPFlow) -> int | None:
+    """Port of the proxy the request came in on. Each LDPlayer instance gets its own proxy port (adb reverse), so the
+    port tells the instances apart; via adb reverse all of them come from 127.0.0.1."""
+    try:
+        return int(flow.client_conn.sockname[1])
+    except (AttributeError, TypeError, IndexError, ValueError):
+        return None
+
+
+def host_file(proxy_port: int | None) -> Path:
+    """garena_host_<proxy port>.json: the Garena IP of the instance behind this proxy port (relay: RELAY_PROXY_PORT)."""
+    return GARENA_HOST_FILE.with_name(f"garena_host_{proxy_port}.json") if proxy_port else GARENA_HOST_FILE
+
+
+def _save_garena_ip(body: bytes, url: str, proxy_port: int | None = None) -> None:
+    """Find and save the Garena game server IP from auth responses (any mode): per instance in
+    garena_host_<proxy port>.json and, as before, in garena_host.json (last login of any instance)."""
+    for m in _IP_RE.finditer(body):
+        ip = m.group(1).decode()
+        parts = ip.split(".")
+        if not all(0 <= int(p) <= 255 for p in parts):
+            continue
+        first = int(parts[0])
+        if first in (0, 10, 127) or ip.startswith("192.168.") or ip.startswith("172.16."):
+            continue
+        files = [GARENA_HOST_FILE] + ([host_file(proxy_port)] if proxy_port else [])
+        for path in files:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                if old.get("ip") == ip:
+                    continue
+                path.write_text(json.dumps({"ip": ip, "port": 10104}, indent=2), encoding="utf-8")
+                print(f"[HFH] Garena-Server-IP gespeichert: {ip} in {path.name} (aus {url})")
+            except (OSError, ValueError) as e:
+                print(f"[HFH] {path.name}: {e}")
+        return
