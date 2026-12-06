@@ -655,7 +655,11 @@ class Launcher:
                      "für den stehenden Timer CC-KI ausschalten.")
         self.show_ccai()
         if self.settings["mode"] == "garena":
-            self.job(self._ccai_garena_switch)  # start/stop the relay + redirect for the stopped timer
+            relay_up = (self.server_proc is not None and self.server_proc.poll() is None) or port_in_use(GAME_PORT)
+            if (self.ccai_on() or stop) and not relay_up:
+                self.job(self._ccai_garena_switch)  # relay + redirect must come up first -> the game reconnects once
+            elif relay_up:
+                self.log("Kein Neustart nötig – das Relay liest den Timer beim nächsten Match neu.")
         elif not self.remote():
             self.job(self.switch_server_job)  # the relay goes in front of the server, or away again
 
