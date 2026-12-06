@@ -235,6 +235,34 @@ def timer_stopped() -> bool:
         return False
 
 
+END_SWITCH = "cc_end.json"      # {"end": true}: launcher asks the relay to finish the current timed match now
+STATUS_FILE = "cc_status.json"  # relay -> launcher: is a timed CC match live (for the "Run beenden" button / close popup)
+
+
+def end_requested() -> bool:
+    try:
+        return json.loads((HOST_FILE.parent / END_SWITCH).read_text(encoding="utf-8")).get("end") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def clear_end_request():
+    try:
+        (HOST_FILE.parent / END_SWITCH).write_text(json.dumps({"end": False}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def write_status(active, session, actions):
+    """Let the launcher see whether a timed CC match is live (for the button and the close popup)."""
+    try:
+        (HOST_FILE.parent / STATUS_FILE).write_text(
+            json.dumps({"active": bool(active), "session": session, "actions": actions,
+                        "ts": round(time.time(), 1)}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _hex_ip(h):
     """IPv4 from a /proc/net/tcp(6) address (little-endian hex; IPv6 entries as v4-mapped)."""
     b = bytes.fromhex(h[-8:])
@@ -565,7 +593,9 @@ class MatchTracker:
 
 
 TIMED_ROOMS = {}  # session -> time_end (s) of timed rooms (club boss); kept across client reconnects
-TIME_GRACE = 120  # seconds without match input from the client before the relay sends TIME_END (2 min)
+TIME_GRACE = 75  # seconds without match input before the relay sends TIME_END on its own. 75 s because in real
+# frozen runs (captures 2026-12-06) in-play pauses never exceeded ~60 s while the end-of-run silence was clearly
+# longer; this nearly halves the old 120 s wait without ever firing mid-rally. The "Run beenden" button ends at once.
 STALL_BUDGET = 180  # hard wall-time buffer beyond time_end: if the match runs this much longer than the nominal
 # duration, the relay forces TIME_END even while the client is still active (timer-stall safety net,
 # Dizzy 06.12.2026: the client's countdown stopped at 05:00 and rallies ran for 900+ s)
@@ -775,13 +805,21 @@ async def relay_session(client_r, client_w):
             while not done.is_set():
                 await asyncio.sleep(2)
                 now = time.time()
-                if timer.due(now):
+                active = bool(timer.first_start) and not timer.ended and timer.session in TIMED_ROOMS
+                write_status(active, timer.session, timer.serves + timer.ults)
+                manual = end_requested()
+                if manual:
+                    clear_end_request()
+                    log.info("  RELAY manual end requested" + ("" if active else " (no active timed match, ignored)"))
+                if (manual and active) or timer.due(now):
                     elapsed = now - timer.wall_start if timer.wall_start else 0
                     body = timer.result_request()
                     capture("R", MSG_RESULT, FLAG_ENCRYPT, body)
                     await garena.send(MSG_RESULT, body)
+                    write_status(False, timer.session, timer.serves + timer.ults)
                     log.info(f"  RELAY sent 0x0304 TIME_END for match {timer.session} "
-                             f"(wall {elapsed:.0f} s, serves {timer.serves}, ults {timer.ults})")
+                             f"({'manual' if manual else 'auto'}; wall {elapsed:.0f} s, "
+                             f"serves {timer.serves}, ults {timer.ults})")
         except (ConnectionError, asyncio.CancelledError):
             pass
 

@@ -360,7 +360,11 @@ class Launcher:
         # club boss countdown: runs normally or stays at 05:00 (relay sends the AI's choices as own requests)
         self.timer_btn = tk.Button(mode_frame, text="Timer: läuft", bg="#0f3460", activebackground="#1a5276",
                                    command=self.timer_clicked, **btn)
-        self.timer_btn.pack(pady=(0, 10))
+        self.timer_btn.pack(pady=(0, 4))
+        # manual "the run is over": tells the relay to send the result now instead of waiting for the silence timeout
+        self.end_btn = tk.Button(mode_frame, text="Run beenden", bg="#0f3460", activebackground="#1a5276",
+                                 command=self.end_run_clicked, **btn)
+        self.end_btn.pack(pady=(0, 10))
 
         # emulator choice
         emu_row = tk.Frame(self.root, bg=BG)
@@ -626,6 +630,8 @@ class Launcher:
         self.timer_btn.configure(text=i18n.tr("Timer: steht" if stopped else "Timer: läuft"),
                                  state="normal" if usable else "disabled",
                                  bg="#b03a2e" if stopped else "#0f3460")
+        self.end_btn.configure(text=i18n.tr("Run beenden"),
+                               state="normal" if garena else "disabled", bg="#0f3460")
 
     def timer_file(self) -> Path:
         return self.base / "server" / "accounts" / "cc_timer.json"  # server/garena_relay.py TIMER_SWITCH
@@ -662,6 +668,63 @@ class Launcher:
                 self.log("Kein Neustart nötig – das Relay liest den Timer beim nächsten Match neu.")
         elif not self.remote():
             self.job(self.switch_server_job)  # the relay goes in front of the server, or away again
+
+    def end_file(self) -> Path:
+        return self.base / "server" / "accounts" / "cc_end.json"  # server/garena_relay.py END_SWITCH
+
+    def status_file(self) -> Path:
+        return self.base / "server" / "accounts" / "cc_status.json"  # server/garena_relay.py STATUS_FILE
+
+    def relay_running(self) -> bool:
+        return (self.server_proc is not None and self.server_proc.poll() is None) or port_in_use(GAME_PORT)
+
+    def relay_match_active(self) -> bool:
+        """True if the relay reports a live timed CC match (fresh status, see garena_relay.write_status)."""
+        try:
+            d = json.loads(self.status_file().read_text(encoding="utf-8"))
+            return d.get("active") is True and (time.time() - float(d.get("ts", 0))) < 15
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
+
+    def end_run_clicked(self):
+        """Tell the relay to send the club-contest result now instead of waiting for the silence timeout."""
+        if self.settings.get("mode") != "garena" or not self.ccai_usable():
+            return
+        if not self.relay_running():
+            self.log("Run beenden: Das Relay läuft gerade nicht.")
+            return
+        try:
+            self.end_file().parent.mkdir(parents=True, exist_ok=True)
+            self.end_file().write_text(json.dumps({"end": True}), encoding="utf-8")
+        except OSError as e:
+            self.log(f"Run beenden: {e}")
+            return
+        if self.relay_match_active():
+            self.log("Run beenden: Ergebnis wird sofort gesendet (kein Warten auf die Stille-Erkennung).")
+        else:
+            self.log("Run beenden gesendet – falls gerade kein Match läuft, passiert nichts.")
+
+    def graceful_end_run(self):
+        """End the current timed match via the relay and wait until it reports done (used by on_close)."""
+        try:
+            self.end_file().parent.mkdir(parents=True, exist_ok=True)
+            self.end_file().write_text(json.dumps({"end": True}), encoding="utf-8")
+        except OSError as e:
+            self.log(f"Run beenden: {e}")
+            return
+        self.log("Beende laufenden Run und sende das Ergebnis ...")
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            time.sleep(0.3)
+            if not self.relay_match_active():
+                self.log("Run beendet – Ergebnis gesendet.")
+                time.sleep(1.0)
+                return
+        self.log("Zeitüberschreitung beim Beenden – schließe trotzdem.")
 
     def ccauto_file(self) -> Path:
         return self.base / "server" / "accounts" / "cc_auto.json"  # server/ccai.py AUTO_SWITCH
@@ -1337,6 +1400,19 @@ class Launcher:
     # --- shutdown --------------------------------------------------------------------
 
     def on_close(self):
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        # a frozen CC run may still be live -> offer to finish it cleanly (send the result) before closing;
+        # otherwise closing kills the relay while the redirect stays and the running match is lost
+        if self.settings.get("mode") == "garena" and self.relay_running() and self.relay_match_active():
+            from tkinter import messagebox
+            if messagebox.askyesno(
+                    "Haikyuu Fly High",
+                    "Ein Club-Contest-Run läuft noch (Timer steht). Soll ich ihn erst sauber beenden und das "
+                    "Ergebnis absenden, bevor der Launcher schließt?",
+                    parent=self.root):
+                self.graceful_end_run()
         self.closing = True
         if self.ccauto_proc:
             try:
