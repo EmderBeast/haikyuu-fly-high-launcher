@@ -678,13 +678,20 @@ class Launcher:
     def relay_running(self) -> bool:
         return (self.server_proc is not None and self.server_proc.poll() is None) or port_in_use(GAME_PORT)
 
-    def relay_match_active(self) -> bool:
-        """True if the relay reports a live timed CC match (fresh status, see garena_relay.write_status)."""
+    def relay_status(self):
+        """The relay's live CC status dict (see garena_relay.write_status), or None if missing/stale (>15 s)."""
         try:
             d = json.loads(self.status_file().read_text(encoding="utf-8"))
-            return d.get("active") is True and (time.time() - float(d.get("ts", 0))) < 15
+            if (time.time() - float(d.get("ts", 0))) < 15:
+                return d
         except (OSError, ValueError, AttributeError, TypeError):
-            return False
+            pass
+        return None
+
+    def relay_match_active(self) -> bool:
+        """True if the relay reports a live timed CC match (fresh status, see garena_relay.write_status)."""
+        d = self.relay_status()
+        return bool(d and d.get("active") is True)
 
     def end_run_clicked(self):
         """Tell the relay to send the club-contest result now instead of waiting for the silence timeout."""
@@ -693,13 +700,33 @@ class Launcher:
         if not self.relay_running():
             self.log("Run beenden: Das Relay läuft gerade nicht.")
             return
+        # A relay-forced result only counts once the run was played far enough; Garena rejects a too-early end
+        # with "Matchdaten-Fehler 5" (error 1147). Capture 2026-12-06: rejected at <=31 serves+ults, counted at
+        # >=48. Warn (not block) below this so no run is wasted on a 1147. Heuristic threshold, easy to retune.
+        MIN_ACTIONS = 45
+        st = self.relay_status()
+        if st and st.get("active") is True:
+            try:
+                acts = int(st.get("actions") or 0)
+            except (TypeError, ValueError):
+                acts = 0
+            if acts < MIN_ACTIONS:
+                from tkinter import messagebox
+                if not messagebox.askyesno(
+                        "Haikyuu Fly High",
+                        f"Dieser Run hat erst {acts} Aktionen (Serves + Ultis). Erfahrungsgemäß zählt ein per "
+                        f"Knopf beendeter Run erst ab ~{MIN_ACTIONS} – darunter lehnt Garena oft mit "
+                        f"„Matchdaten-Fehler 5“ ab. Trotzdem jetzt beenden?",
+                        parent=self.root):
+                    self.log(f"Run beenden abgebrochen – nur {acts} Aktionen (zu kurz, zählt evtl. nicht).")
+                    return
         try:
             self.end_file().parent.mkdir(parents=True, exist_ok=True)
             self.end_file().write_text(json.dumps({"end": True}), encoding="utf-8")
         except OSError as e:
             self.log(f"Run beenden: {e}")
             return
-        if self.relay_match_active():
+        if st and st.get("active") is True:
             self.log("Run beenden: Ergebnis wird sofort gesendet (kein Warten auf die Stille-Erkennung).")
         else:
             self.log("Run beenden gesendet – falls gerade kein Match läuft, passiert nichts.")
