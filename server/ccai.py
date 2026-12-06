@@ -1,8 +1,11 @@
-"""Club Contest AI ("CC-KI" button of the launcher): the server plays the user's attacker, blocker, substitution and
-morale choices of a club boss match itself, for every account / emulator that is connected to this server.
+"""Club Contest AI ("CC-KI" button of the launcher): plays the user's attacker, blocker, substitution and morale
+choices of a club boss match automatically.
 
-Off unless accounts/cc_ai.json says {"on": true} (written by the launcher); read when a match is created. It only
-exists in this server: with the launcher on "Garena (offiziell)" nothing of it runs.
+On the private server, the server itself uses this module during simulation. On Garena, server/garena_relay.py
+sits between the client and Garena as a protocol-aware TCP relay, reads the window data from Garena's frames,
+and sends the AI choices back to Garena.
+
+Off unless accounts/cc_ai.json says {"on": true} (written by the launcher); read when a match is created.
 
 The rules come from the simulator (hfh-sim-repo/tools/ai, 03.12.2026: 187.0M against 177.5M of the old plan over 4200
 matches) and are written for the cards of PLAN. Cards that are not in the line-up are skipped; what is left is general:
@@ -13,6 +16,7 @@ import json
 import accounts
 
 SWITCH = "cc_ai.json"
+AUTO_SWITCH = "cc_auto.json"  # launcher "CC-Auto: Start/Stop", Garena relay only
 ULT = 100000  # skill ids from here on are a card's own, below are the plain actions
 PLAN = {
     "opening": 5104,  # first spike of the match: Futakuchi (his S3 and memory buff the team)
@@ -24,11 +28,60 @@ PLAN = {
 }
 
 
-def enabled() -> bool:
+PLANS = "cc_plans.json"  # {"power": state, "receive": ..., ...}: best team per opponent specialty (account search)
+SPECIALTIES = ("receive", "quick", "block", "power")
+
+
+def plan_from_state(state: dict) -> dict:
+    """Account search state (hfh-sim-repo/tools/ai acc_best.json) -> PLAN."""
+    return {"opening": state["open"], "scorer": state["fin"], "carry": state["main"],
+            "block": tuple(state.get("blockUlt") or ()),
+            "subs": tuple(tuple(s) for s in state.get("subs") or ())}
+
+
+OPP_FILE = "cc_opp.json"  # {"specialty": "power"}: read off the club contest screen by the CC-Auto run
+
+
+def opp_specialty() -> str | None:
     try:
-        return json.loads((accounts.ACCOUNTS / SWITCH).read_text(encoding="utf-8")).get("on") is True
+        s = json.loads((accounts.ACCOUNTS / OPP_FILE).read_text(encoding="utf-8")).get("specialty")
+        return s if s in SPECIALTIES else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def plans() -> dict:
+    try:
+        data = json.loads((accounts.ACCOUNTS / PLANS).read_text(encoding="utf-8"))
+        return {k: v for k, v in data.items() if k in SPECIALTIES and isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def plan_for(specialty: str | None) -> dict:
+    """The plan for this opponent specialty; the fixed PLAN if there is none."""
+    state = plans().get(specialty or "")
+    if state:
+        try:
+            return plan_from_state(state)
+        except (KeyError, TypeError):
+            pass
+    return PLAN
+
+
+def _switch(name: str) -> bool:
+    try:
+        return json.loads((accounts.ACCOUNTS / name).read_text(encoding="utf-8")).get("on") is True
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def enabled() -> bool:
+    return _switch(SWITCH)
+
+
+def auto() -> bool:
+    return _switch(AUTO_SWITCH)
 
 
 class Policy:

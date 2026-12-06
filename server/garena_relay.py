@@ -2,15 +2,20 @@
 
 Sits between the game client and Garena's server (iptables DNAT keeps the redirect active,
 the launcher runs this instead of server.py). All packets are forwarded transparently except
-during a Club Contest match with CC-KI enabled: the relay reads the ultimate-skill windows
-from Garena's rally frames and replaces the client's own 0x030A choice with the AI's.
+during a Club Contest match with CC-KI enabled.
 
-The relay sends its own 0x030A/0x0309, which shifts the server's input counter (order) and
-stalls the client's countdown at 05:00 (captures/TIMER_BLEIBT_BEI_5_MINUTEN.md, Dizzy
-06.12.2026). This is intentional: with no time limit, all rallies play out until the score
-limit (bo_score). The client's own 0x030A is dropped and answered with a forged minimal
-response so it doesn't hang. After 2 minutes of client silence (TIME_GRACE) or time_end +
-STALL_BUDGET wall-clock seconds, the TimeKeeper sends 0x0304 TIME_END so the result counts.
+Timer stall at 05:00 (order_bias): the client only latches its countdown start (roundStartTime)
+when it receives a rally reply whose input counter `order` is 0, and then GetMatchRemainTime
+counts down from the stage time; if roundStartTime is never set, GetMatchRemainTime keeps
+returning the full stage time, so the countdown stays at 05:00 (client IL:
+MatchFeature.MatchLoadingEventSystem::RecordRoundStartTime, Utils/Match::GetMatchRemainTime,
+decoded/analysis/client_logic.md). So in a CC match the relay adds +order_bias to the `order`
+of every rally reply going to the client (0x0303/0x0307/0x030A/0x030B/0x0309), so the client
+never sees order 0 and the countdown never starts. The relay subtracts the bias again from the
+client's own inputs (adjust_order) before forwarding them to Garena, so Garena keeps its own
+unshifted order sequence and accepts everything (no "Matchdaten-Fehler"). The relay sends no
+inputs of its own. With the countdown frozen the client never sends 0x0304 TIME_END; after 2
+minutes of client silence (TIME_GRACE) the TimeKeeper sends it so the result still counts.
 
 The Garena server IP is the original destination of the game's socket in the emulator (RELAY_ADB, RELAY_SERIAL:
 read over adb from /proc/net/tcp, each instance has its own server), else accounts/garena_host_<RELAY_PROXY_PORT>.json (this instance's proxy port), else
@@ -311,6 +316,10 @@ class MatchTracker:
         self.relay_ult_pending = 0  # own 0x030A confirmations not yet received from Garena
         self.relay_sub_pending = 0  # own 0x0309 confirmations not yet received
         self.order_offset = 0  # how many extra inputs the relay sent; added to client's order before forwarding
+        self.order_bias = 0  # added to the order the client sees (never 0 -> countdown never starts), removed again on the client's inputs
+        self._stall_logged = False  # log the order shift once per match
+        self.first_start_time = None  # first start_time from 0x0303; all later ones are frozen to this
+        self.deferred_forge = None  # forged 0x030A response body, sent to client on next Garena frame
         self.specialty = None
         self.plan = ccai.PLAN
 
@@ -330,6 +339,8 @@ class MatchTracker:
                 self.active = False
                 return
             self.active = True
+            self.order_bias = 1  # client never sees order 0 -> countdown frozen at 05:00
+            self._stall_logged = False
             self.session = info.session
             self.rally = 0
             self.order = 0
@@ -457,14 +468,25 @@ class MatchTracker:
     ORDER_MSGS = {
         MSG_SERVE: ("base", P.PVPHandleServeC2S),
         MSG_MATCH: ("order", P.PVPMatchDataC2S),
+        MSG_ULTIMATE: ("base", P.PVPUltimateSkillC2S),
         MSG_MORALE: ("base", P.PVPMoraleSkillC2S),
         MSG_FORMATION: ("base", P.PVPFormationChangeC2S),
     }
 
+    # S2C rally replies that carry a top-level order field (the counter the client echoes back)
+    S2C_ORDER_MSGS = {
+        MSG_MATCH: P.PVPMatchDataS2C,
+        MSG_SERVE: P.PVPHandleServeS2C,
+        MSG_ULTIMATE: P.PVPUltimateSkillS2C,
+        MSG_MORALE: P.PVPMoraleSkillS2C,
+        MSG_FORMATION: P.PVPFormationChangeS2C,
+    }
+
     def adjust_order(self, mid, body):
-        """Add order_offset to a client message's order before forwarding to Garena.
-        Returns the adjusted body, or the original if no adjustment needed."""
-        if not self.order_offset or not self.active:
+        """Remove order_bias from a client input's order before forwarding to Garena, so Garena sees its own
+        unshifted sequence (the client sees order+bias, Garena the real order). The first PVPMatchDataC2S
+        carries order=-1 (sentinel) and is left unchanged. Returns the adjusted body, or the original."""
+        if not self.order_bias or not self.active:
             return body
         spec = self.ORDER_MSGS.get(mid)
         if not spec:
@@ -472,15 +494,50 @@ class MatchTracker:
         style, cls = spec
         try:
             msg = cls.FromString(body[1:])
-            if style == "base" and msg.base.order:
-                msg.base.order += self.order_offset
-            elif style == "order" and msg.order:
-                msg.order += self.order_offset
-            else:
+            field = msg.base if style == "base" else msg
+            if field.order <= 0:  # sentinel / not set: nothing to unshift
                 return body
-            adjusted = body[:1] + msg.SerializeToString()
-            log.info(f"  RELAY order fix 0x{mid:04X}: +{self.order_offset}")
-            return adjusted
+            field.order -= self.order_bias
+            return body[:1] + msg.SerializeToString()
+        except Exception:
+            return body
+
+    def bias_s2c_order(self, mid, body):
+        """Add order_bias to a rally reply's order before it reaches the client, so the client never sees
+        order 0 and therefore never latches roundStartTime -> the countdown stays at 05:00. Returns the
+        biased body (a new object) or the original body unchanged."""
+        if not self.order_bias or not self.active:
+            return body
+        cls = self.S2C_ORDER_MSGS.get(mid)
+        if cls is None:
+            return body
+        try:
+            msg = cls.FromString(body[1:])
+            orig = msg.order
+            msg.order += self.order_bias
+            if not self._stall_logged:
+                self._stall_logged = True
+                log.info(f"  RELAY timer stall: client order {orig} -> {msg.order} (countdown frozen at 05:00)")
+            return body[:1] + msg.SerializeToString()
+        except Exception:
+            return body
+
+    def freeze_start_time(self, mid, body):
+        """Freeze start_time in 0x0303 responses to the first value so the client's countdown stays at 05:00."""
+        if not self.active or mid != MSG_MATCH:
+            return body
+        try:
+            msg = P.PVPMatchDataS2C.FromString(body[1:])
+            if msg.start_time:
+                if self.first_start_time is None:
+                    self.first_start_time = msg.start_time
+                    log.info(f"  RELAY timer freeze: first start_time={msg.start_time}")
+                elif msg.start_time != self.first_start_time:
+                    orig = msg.start_time
+                    msg.start_time = self.first_start_time
+                    body = body[:1] + msg.SerializeToString()
+                    log.info(f"  RELAY timer freeze: {orig} -> {self.first_start_time} (delta {orig - self.first_start_time}s)")
+            return body
         except Exception:
             return body
 
@@ -656,60 +713,32 @@ async def relay_session(client_r, client_w):
                 log.debug(f"  G->C 0x{mid:04X} f={flags:02X} {len(body)}B {body[:32].hex()}")
                 capture("G", mid, flags, body)
                 plain = garena.last_plain
-                window, subs = None, []
                 if mid == MSG_CREATE:
                     timer.on_create(body)
                 if mid == MSG_MATCH:
                     timer.on_match(body)
                 if mid == MSG_CREATE:
                     tracker.on_create(body)
-                elif mid in FRAME_REPLIES:
-                    window, subs = tracker.on_frames(mid, body)
-                elif mid == MSG_FORMATION and tracker.active:
-                    try:
-                        sr = P.PVPFormationChangeS2C()
-                        sr.ParseFromString(body[1:])
-                        if sr.order:
-                            tracker.order = sr.order
-                    except Exception:
-                        pass
+                    if tracker.active:
+                        try:
+                            cr = P.PVPCreateS2C.FromString(body[1:])
+                            if cr.info.time_end:
+                                log.info(f"  RELAY timer override: time_end {cr.info.time_end} -> 99999")
+                                cr.info.time_end = 99999
+                                body = body[:1] + cr.SerializeToString()
+                        except Exception:
+                            pass
                 elif mid == MSG_RESULT:
                     tracker.on_result()
-                # Intercept Garena's confirmations of the relay's own requests (don't forward to client)
-                intercepted = False
-                if mid == MSG_ULTIMATE and tracker.active and tracker.relay_ult_pending > 0:
-                    tracker.relay_ult_pending -= 1
-                    intercepted = True
-                    log.debug(f"  RELAY intercepted own 0x030A confirmation ({tracker.relay_ult_pending} left)")
-                elif mid == MSG_FORMATION and tracker.active and tracker.relay_sub_pending > 0:
-                    tracker.relay_sub_pending -= 1
-                    intercepted = True
-                    log.debug(f"  RELAY intercepted own 0x0309 confirmation ({tracker.relay_sub_pending} left)")
-                if not intercepted:
+                # Timer stall: the client sees every rally reply's order shifted by +order_bias, so it never
+                # sees order 0 and never starts its countdown (it stays at 05:00). The relay sends no inputs of
+                # its own; adjust_order removes the bias again on the client's inputs so Garena stays in sync.
+                # The TimeKeeper sends 0x0304 TIME_END after 2 min of client silence so the result counts.
+                biased = tracker.bias_s2c_order(mid, body)
+                if biased is not body:
+                    await client.forward(mid, flags, biased, None)
+                else:
                     await client.forward(mid, flags, body, plain)
-                # The relay sends its own 0x030A/0x0309: this shifts the server's order counter and stalls the
-                # client's countdown at 05:00, but all rallies play out (no time limit). The client's own 0x030A
-                # is dropped and answered with a forged response so the match doesn't hang.
-                # The TimeKeeper sends 0x0304 TIME_END after 2 min of silence so the result counts.
-                if window:
-                    fi, gid, rid, choices = window
-                    ult_msg = P.PVPUltimateSkillC2S(
-                        values=[P.SkillInput(player_id=p, skill_id=s) for p, s in choices],
-                        base=P.MatchInputBase(game_id=gid, round_id=rid, frame_index=fi,
-                                              session=tracker.session, order=tracker.order))
-                    await garena.send(MSG_ULTIMATE, b"\x00" + ult_msg.SerializeToString())
-                    tracker.relay_ult_pending += 1
-                    tracker.order_offset += 1
-                    tracker.relay_sent.add((gid, rid, fi))
-                    log.info(f"  RELAY ult: {choices} at f{fi} (from 0x{mid:04X}) offset={tracker.order_offset}")
-                for on, off in subs:
-                    sub_msg = P.PVPFormationChangeC2S(
-                        subs=P.Substitution(on_stage=[on], off_stage=[off]),
-                        base=P.MatchInputBase(session=tracker.session, order=tracker.order))
-                    await garena.send(MSG_FORMATION, b"\x00" + sub_msg.SerializeToString())
-                    tracker.relay_sub_pending += 1
-                    tracker.order_offset += 1
-                    log.info(f"  RELAY sub: {off} -> {on} offset={tracker.order_offset}")
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
@@ -725,6 +754,10 @@ async def relay_session(client_r, client_w):
                 log.debug(f"  C->G 0x{mid:04X} f={flags:02X} {len(body)}B {body[:32].hex()}")
                 capture("C", mid, flags, body)
                 timer.on_client(mid)
+                if mid == MSG_RESULT and tracker.active:
+                    log.info("  RELAY blocked client 0x0304 TIME_END (CC active, relay sends its own later)")
+                    timer.ended = False
+                    continue
                 forged = tracker.forge_client_ult(mid, body)
                 if forged is not None:
                     await client.send(MSG_ULTIMATE, forged)

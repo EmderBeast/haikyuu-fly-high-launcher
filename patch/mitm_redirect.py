@@ -34,6 +34,7 @@ from mitmproxy import http, tls
 PRIVATE_SERVER_IP = "127.0.0.1"
 OLD_SERVER_IPS = ["43.130.174.32"]
 GARENA_HOST_FILE = Path(__file__).resolve().parent.parent / "server" / "accounts" / "garena_host.json"
+CC_AI_FILE = Path(__file__).resolve().parent.parent / "server" / "accounts" / "cc_ai.json"
 _IP_RE = re.compile(rb"(?<!\d)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?!\d)")
 CDN_HOSTS = ["dl-hiq.garena.com"]
 CDN_CACHE = Path(os.environ.get("HFH_CDN_CACHE") or Path(__file__).parent / "cdn-cache")
@@ -164,9 +165,25 @@ def response(flow: http.HTTPFlow) -> None:
     if ("garena" in host or "hiq" in host) and ("json" in content_type or "protobuf" in content_type):
         _save_garena_ip(flow.response.content, url, _proxy_port(flow))
 
-    if mode() != "private":
-        return
     if "json" not in content_type and "protobuf" not in content_type:
+        return
+
+    # In garena mode with CC-KI active: rewrite the Garena server IP to 127.0.0.1 so the game
+    # connects to the relay (via adb reverse tcp:10104) instead of directly to Garena.
+    if mode() != "private" and _cc_ai_on():
+        garena_ip = _last_saved_ip(_proxy_port(flow))
+        if garena_ip:
+            raw = garena_ip.encode()
+            if raw in flow.response.content:
+                if "json" in content_type:
+                    flow.response.content = flow.response.content.replace(raw, PRIVATE_SERVER_IP.encode())
+                else:
+                    flow.response.content = flow.response.content.replace(
+                        raw, PRIVATE_SERVER_IP.encode().ljust(len(raw), b"\x00"))
+                print(f"[HFH] CC-KI relay: Server-IP {garena_ip} -> {PRIVATE_SERVER_IP} in {url}")
+        return
+
+    if mode() != "private":
         return
 
     for old in OLD_SERVER_IPS:
@@ -179,6 +196,22 @@ def response(flow: http.HTTPFlow) -> None:
             flow.response.content = flow.response.content.replace(
                 raw, PRIVATE_SERVER_IP.encode().ljust(len(raw), b"\x00"))
         print(f"[HFH] Server-IP in {url} -> {PRIVATE_SERVER_IP}")
+
+
+def _cc_ai_on() -> bool:
+    try:
+        return json.loads(CC_AI_FILE.read_text(encoding="utf-8")).get("on") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _last_saved_ip(proxy_port: int | None) -> str | None:
+    for path in ([host_file(proxy_port)] if proxy_port else []) + [GARENA_HOST_FILE]:
+        try:
+            return json.loads(path.read_text(encoding="utf-8")).get("ip")
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
 
 
 def _proxy_port(flow: http.HTTPFlow) -> int | None:
