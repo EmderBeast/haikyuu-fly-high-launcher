@@ -654,7 +654,9 @@ class Launcher:
             self.log("Hinweis: Mit CC-KI an spielt der Server die Wahlen selbst und zeigt keine Fenster – "
                      "für den stehenden Timer CC-KI ausschalten.")
         self.show_ccai()
-        if self.settings["mode"] != "garena" and not self.remote():
+        if self.settings["mode"] == "garena":
+            self.job(self._ccai_garena_switch)  # start/stop the relay + redirect for the stopped timer
+        elif not self.remote():
             self.job(self.switch_server_job)  # the relay goes in front of the server, or away again
 
     def ccauto_file(self) -> Path:
@@ -742,7 +744,9 @@ class Launcher:
         self.show_ccai()
 
     def _ccai_garena_switch(self):
-        """Stop/start the server process and update iptables when CC-KI is toggled in garena mode."""
+        """Stop/start the relay and update the iptables redirect when CC-KI or the timer switch changes in garena
+        mode. The relay and the redirect are needed as soon as CC-KI or the stopped timer is on; start_processes and
+        set_redirect read both switches, so passing the actual mode is enough."""
         self.stop_server()
         self.server_proc = None
         for _ in range(20):
@@ -753,10 +757,7 @@ class Launcher:
         if self.ld is not None and self.serial is not None:
             if not self.setup_network():
                 return
-            if self.ccai_on():
-                self.set_redirect("private")
-            else:
-                self.set_redirect("garena")
+            self.set_redirect(self.settings["mode"])
             if self.game_running():
                 self.start_game(restart=True)
 
@@ -925,7 +926,7 @@ class Launcher:
             self.log(f"Port {GAME_PORT} ist schon belegt – nutze den laufenden Server."
                      + (" Für den Online-Server zuerst den anderen Server beenden." if remote else ""))
             self.set_status("server", "läuft (extern)", WARN if remote else OK)
-        elif self.settings["mode"] == "garena" and self.ccai_on():
+        elif self.settings["mode"] == "garena" and (self.ccai_on() or self.timer_stopped()):
             self.server_proc = subprocess.Popen(
                 child_cmd("--run-garena-relay", "--base", str(self.base)),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(env, RELAY_PROXY_PORT=str(PROXY_PORT),
@@ -935,8 +936,8 @@ class Launcher:
             threading.Thread(target=self.stream, args=(self.server_proc, "Garena-Relay"),
                              daemon=True).start()
             if self.wait_port(GAME_PORT, self.server_proc, 15):
-                self.set_status("server", "CC-KI Relay", OK)
-                self.log("Garena-Relay gestartet (CC-KI).")
+                self.set_status("server", "Garena-Relay", OK)
+                self.log("Garena-Relay gestartet.")
             else:
                 self.set_status("server", "Relay-Fehler", BAD)
                 self.log("Garena-Relay ist nicht gestartet (siehe Log).")
@@ -1254,7 +1255,7 @@ class Launcher:
     def set_redirect(self, mode):
         """Add (private/garena+CC-KI) or remove (garena) the iptables redirect. Returns True if changed."""
         before = self.emulator_mode()
-        need_dnat = mode == "private" or (mode == "garena" and self.ccai_on())
+        need_dnat = mode == "private" or (mode == "garena" and (self.ccai_on() or self.timer_stopped()))
         if need_dnat:
             if before != "private":
                 self.remove_redirects()
@@ -1268,7 +1269,7 @@ class Launcher:
         expected = "private" if need_dnat else "garena"
         if after == expected:
             self.log("Umleitung auf den Private Server aktiv." if mode == "private"
-                     else "CC-KI-Relay aktiv – Umleitung bleibt." if need_dnat
+                     else "Relay aktiv – Umleitung bleibt." if need_dnat
                      else "Umleitung entfernt – das Spiel verbindet sich mit Garena.")
         return before != after
 
@@ -1311,7 +1312,7 @@ class Launcher:
     def apply_mode_job(self):
         if self.ld is None or self.serial is None:
             return self.full_start()
-        if self.ccai_on():
+        if self.ccai_on() or self.timer_stopped():
             self.stop_server()
             self.server_proc = None
             for _ in range(20):
