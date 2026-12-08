@@ -75,6 +75,13 @@ FRAME_REPLIES = {
     MSG_MORALE: P.PVPMoraleSkillS2C,
 }
 
+# pvp_type of the rooms the relay freezes: 5-min countdown (time_end=300), match ends with a
+# PVP_RESULT_TIME_END result carrying home_serve_ball_num/home_great_skill_num/home_hand_great_skill_num.
+# Club Contest (FIGHT_ASSOC_BOSS) and Speciality Trial (FIGHT_SPECIFIC_TRIAL) are identical here
+# (capture 2026-12-07: both time_end=300, both end with type=2 TIME_END and the same temp_args shape),
+# so the order_bias stall + TimeKeeper transfer 1:1 between them.
+TIMED_TYPES = (P.FIGHT_ASSOC_BOSS, P.FIGHT_SPECIFIC_TRIAL)
+
 CAPTURE_DIR = Path(__file__).parent.parent / "captures" / (
     "private_relay" if os.environ.get("RELAY_TARGET") else "garena_relay")  # relay in front of our own server
 CAPTURE_SKIP = {0x0301, 0x1B07, 0x1002}  # heartbeat and chat/broadcasts (other players' names)
@@ -358,7 +365,7 @@ class MatchTracker:
             if resp.error:
                 return
             info = resp.info
-            if info.room_args.pvp_type != P.FIGHT_ASSOC_BOSS:
+            if info.room_args.pvp_type not in TIMED_TYPES:
                 self.active = False
                 return
             # "Timer: steht" also needs the AI's choices; on our own server CC-KI stays off then, else the server
@@ -384,7 +391,7 @@ class MatchTracker:
             self.pid = {c: i for i, c in self.conf.items()}
             self.specialty = ccai.opp_specialty()
             self.plan = ccai.plan_for(self.specialty)
-            log.info(f"  RELAY CC match: session={self.session} lineup={self.conf} "
+            log.info(f"  RELAY timed match: type={info.room_args.pvp_type} session={self.session} lineup={self.conf} "
                      f"opp={self.specialty or '?'} plan={'own' if self.plan is not ccai.PLAN else 'fixed'}")
         except Exception as e:
             log.error(f"  RELAY on_create: {e!r}")
@@ -613,7 +620,7 @@ def load_timed_rooms():
             rec = json.loads(line)
             if rec.get("d") == "G" and rec.get("mid") == MSG_CREATE:
                 info = P.PVPCreateS2C.FromString(base64.b64decode(rec["body"])[1:]).info
-                if info.time_end and info.room_args.pvp_type == P.FIGHT_ASSOC_BOSS:
+                if info.time_end and info.room_args.pvp_type in TIMED_TYPES:
                     TIMED_ROOMS[info.session] = info.time_end
         except Exception:
             continue
@@ -640,7 +647,7 @@ class TimeKeeper:
         try:
             resp = P.PVPCreateS2C.FromString(body[1:])
             info = resp.info
-            if not resp.error and info.time_end and info.room_args.pvp_type == P.FIGHT_ASSOC_BOSS:
+            if not resp.error and info.time_end and info.room_args.pvp_type in TIMED_TYPES:
                 TIMED_ROOMS[info.session] = info.time_end
                 self._new(info.session)
         except Exception as e:
