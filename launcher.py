@@ -247,6 +247,35 @@ class LDPlayer:
     def enable_root(self, index):
         return run([self.console, "modify", "--index", str(index), "--root", "1"])
 
+    def config_file(self, index) -> Path:
+        return self.folder / "vms" / "config" / f"leidian{index}.config"
+
+    def adb_enabled(self, index) -> bool | None:
+        """LDPlayer's "ADB debugging" setting (basicSettings.adbDebug: 0 = off, the default of a fresh
+        LDPlayer 9/14; 1 = local connection). Off: adb never sees the instance. None = unknown."""
+        try:
+            cfg = json.loads(self.config_file(index).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return bool(cfg.get("basicSettings.adbDebug", 0))
+
+    def enable_adb(self, index) -> bool:
+        """ADB debugging -> local connection. Only while the instance is stopped (LDPlayer rewrites its
+        config on exit). True if the setting was changed."""
+        f = self.config_file(index)
+        try:
+            cfg = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if cfg.get("basicSettings.adbDebug", 0):
+            return False
+        cfg["basicSettings.adbDebug"] = 1
+        try:
+            f.write_text(json.dumps(cfg, indent=4, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            return False
+        return True
+
 
 # ----------------------------------------------------------------------------
 # GUI
@@ -259,6 +288,10 @@ OK = "#00ff88"
 WARN = "#ffaa00"
 BAD = "#ff6b6b"
 GREY = "#aaaaaa"
+RUN_LIGHT_TH = 48  # run light turns green from this many actions (captures: Garena counts a run at >=48)
+RUN_LIGHT_RED = "#e74c3c"
+RUN_LIGHT_GREEN = "#2ecc71"
+RUN_LIGHT_DIM = "#5a2730"
 
 
 class Launcher:
@@ -317,6 +350,16 @@ class Launcher:
         tk.Label(titles, text="Launcher", bg=BG, fg="#eeeeee", font=font).pack(anchor="w")
         tk.Button(header, text="DE / EN", command=self.toggle_language, bg=PANEL, fg="#eeeeee",
                   relief="flat", cursor="hand2", font=("Segoe UI", 8)).pack(side="left", padx=(16, 0))
+        # keep the launcher above other windows (optional, remembered in settings)
+        self.topmost_on = bool(self.settings.get("always_on_top", False))
+        try:
+            self.root.attributes("-topmost", self.topmost_on)
+        except tk.TclError:
+            pass
+        self.topmost_btn = tk.Button(header, text=i18n.tr("Immer oben"), command=self.toggle_topmost,
+                                     bg="#2e7d32" if self.topmost_on else PANEL, fg="#eeeeee",
+                                     relief="flat", cursor="hand2", font=("Segoe UI", 8))
+        self.topmost_btn.pack(side="left", padx=(8, 0))
 
         # mode panel
         mode_frame = tk.Frame(self.root, bg=PANEL, highlightbackground=ACCENT,
@@ -365,6 +408,20 @@ class Launcher:
         self.end_btn = tk.Button(mode_frame, text="Run beenden", bg="#0f3460", activebackground="#1a5276",
                                  command=self.end_run_clicked, **btn)
         self.end_btn.pack(pady=(0, 10))
+        # run light (Ampel): dark = no match, red < RUN_LIGHT_TH actions, green from RUN_LIGHT_TH (safe to end)
+        light_row = tk.Frame(mode_frame, bg=PANEL)
+        light_row.pack(pady=(0, 10))
+        self.light_canvas = tk.Canvas(light_row, width=24, height=24, bg=PANEL, highlightthickness=0)
+        self.light_canvas.pack(side="left", padx=(0, 8))
+        self.light_dot = self.light_canvas.create_oval(3, 3, 21, 21, fill=RUN_LIGHT_DIM,
+                                                       outline="#0a0a12", width=2)
+        self.light_label = tk.Label(light_row, text=i18n.tr("kein Match aktiv"), bg=PANEL, fg=GREY,
+                                    font=("Segoe UI", 10, "bold"))
+        self.light_label.pack(side="left")
+        # morale point counter: each team's Team Morale per rally (server/moralecount.py -> morale_status.json)
+        self.morale_label = tk.Label(mode_frame, text=i18n.tr("Moral: noch kein Match"), bg=PANEL, fg=GREY,
+                                     font=("Segoe UI", 9, "bold"), justify="left")
+        self.morale_label.pack(pady=(0, 10))
 
         # emulator choice
         emu_row = tk.Frame(self.root, bg=BG)
@@ -427,7 +484,7 @@ class Launcher:
         self.status = {}
         for key, text in (("server", "Server"), ("proxy", "Proxy"),
                           ("emu", "Emulator"), ("game", "Spiel")):
-            var = tk.StringVar(value=f"{text}: --")
+            var = tk.StringVar(value=f"{i18n.tr(text)}: --")
             lbl = tk.Label(status, textvariable=var, bg=BG, fg=GREY, font=font)
             lbl.pack(side="left", padx=(0, 18))
             self.status[key] = (var, lbl, text)
@@ -446,6 +503,8 @@ class Launcher:
         if i18n.LANG != "de":
             i18n.patch_messagebox()
         self.poll_admin()
+        self.poll_run_light()
+        self.poll_morale()
 
     # --- UI helpers (thread-safe) -------------------------------------------
 
@@ -513,7 +572,11 @@ class Launcher:
         if wanted == "private" and remote:
             text += f" – online: {remote[0]}"
         color = OK if wanted == "private" else "#5dade2"
-        if active is not None and active != wanted:
+        # garena + CC-KI/timer: the redirect to 127.0.0.1 is expected (the relay connects on to Garena)
+        via_relay = wanted == "garena" and active == "private" and (self.ccai_on() or self.timer_stopped())
+        if via_relay:
+            text += "  (über Relay)"
+        elif active is not None and active != wanted:
             text += f"  (Emulator noch: {MODES[active]})"
             color = WARN
 
@@ -535,12 +598,12 @@ class Launcher:
         labels = [e[0] for e in self.emu_entries]
         self.emu_box.configure(values=labels)
         if not self.emu_entries:
-            self.emu_choice.set("Kein LDPlayer gefunden")
+            self.emu_choice.set(i18n.tr("Kein LDPlayer gefunden"))
             return
         forced = os.environ.get("HFH_INSTANCE")  # tests: always this instance, never another one
         if forced is not None and forced.strip().isdigit():
             pick = next((e for e in self.emu_entries if e[2] == int(forced)), None)
-            self.emu_choice.set(pick[0] if pick else f"Instanz #{forced} nicht gefunden")
+            self.emu_choice.set(pick[0] if pick else i18n.tr(f"Instanz #{forced} nicht gefunden"))
             if pick is None:
                 self.emu_entries = []
             return
@@ -601,6 +664,80 @@ class Launcher:
             self.ccauto_proc = None
         self.show_ccai()
         self.root.after(2000, self.poll_admin)
+
+    def toggle_topmost(self):
+        """Keep the launcher window above others (remembered in settings)."""
+        self.topmost_on = not getattr(self, "topmost_on", False)
+        try:
+            self.root.attributes("-topmost", self.topmost_on)
+        except tk.TclError:
+            pass
+        self.topmost_btn.configure(bg="#2e7d32" if self.topmost_on else PANEL)
+        self.settings["always_on_top"] = self.topmost_on
+        save_settings(self.settings)
+        self.log("Launcher bleibt jetzt immer oben." if self.topmost_on
+                 else "Launcher ist nicht mehr immer oben.")
+
+    def poll_run_light(self):
+        """Live run light from the relay's cc_status: dark=no match, red<threshold, green=safe to end."""
+        if self.closing:
+            return
+        try:
+            d = self.relay_status()
+            if d and d.get("active") is True:
+                try:
+                    acts = int(d.get("actions") or 0)
+                except (TypeError, ValueError):
+                    acts = 0
+                if acts >= RUN_LIGHT_TH:
+                    self.light_canvas.itemconfig(self.light_dot, fill=RUN_LIGHT_GREEN)
+                    self.light_label.configure(fg=RUN_LIGHT_GREEN,
+                                               text=i18n.tr("SICHER - Run beenden!") + f"  ({acts})")
+                else:
+                    self.light_canvas.itemconfig(self.light_dot, fill=RUN_LIGHT_RED)
+                    self.light_label.configure(fg=RUN_LIGHT_RED,
+                                               text=i18n.tr("Freeze aktiv - noch") + f" {RUN_LIGHT_TH - acts}  ({acts})")
+            else:
+                self.light_canvas.itemconfig(self.light_dot, fill=RUN_LIGHT_DIM)
+                self.light_label.configure(fg=GREY, text=i18n.tr("kein Match aktiv"))
+        except tk.TclError:
+            return
+        except Exception:
+            pass
+        self.root.after(500, self.poll_run_light)
+
+    def morale_file(self) -> Path:
+        return self.base / "server" / "accounts" / "morale_status.json"  # server/moralecount.py STATUS_FILE
+
+    def poll_morale(self):
+        """Morale point counter: Team Morale now (start of the current rally) / max, morale gained this match and
+        Team Morale Awakenings, for both teams. Written by the private server and the Garena relay."""
+        if self.closing:
+            return
+        try:
+            try:
+                d = json.loads(self.morale_file().read_text(encoding="utf-8"))
+                teams = d["teams"]
+            except (OSError, ValueError, KeyError, TypeError):
+                d, teams = None, None
+            if not teams or len(teams) < 2:
+                text, color = i18n.tr("Moral: noch kein Match"), GREY
+            else:
+                mx = d.get("max", 120)
+                def side(name, t):
+                    return (f"{i18n.tr(name)}: {t.get('now', 0)}/{mx}   {i18n.tr('gesammelt')} {t.get('gained', 0)}"
+                            f"   {i18n.tr('Erwachen')} {t.get('awaken', 0)}x")
+                head = (i18n.tr("Moral – Ballwechsel") + f" {d.get('rally', 0)}" if d.get("active")
+                        else i18n.tr("Moral – letztes Match"))
+                text = "\n".join((head, side("Du", teams[0]), side("Gegner", teams[1])))
+                color = "#f1c40f" if d.get("active") else GREY
+            if self.morale_label.cget("text") != text:
+                self.morale_label.configure(text=text, fg=color)
+        except tk.TclError:
+            return
+        except Exception:
+            pass
+        self.root.after(1000, self.poll_morale)
 
     def ccai_file(self) -> Path:
         return self.base / "server" / "accounts" / "cc_ai.json"  # server/ccai.py SWITCH
@@ -1142,10 +1279,28 @@ class Launcher:
         self.settings.update(ldplayer=str(folder), index=index)
         save_settings(self.settings)
 
+        if self.ld.is_running(index) and self.ld.adb_enabled(index) is False and not self.adb_answers():
+            # fresh LDPlayer: "ADB debugging" is off, adb would never see the instance (endless "connecting")
+            if not self.ask_main("In LDPlayer ist „ADB-Debugging“ aus. Ohne das kann sich der Launcher nicht mit "
+                                 "dem Emulator verbinden.\n\nSoll der Launcher LDPlayer kurz beenden, ADB-Debugging "
+                                 "einschalten und neu starten?"):
+                self.log("ADB-Debugging ist aus. In LDPlayer: Einstellungen → Sonstiges → ADB-Debugging: "
+                         "Lokale Verbindung öffnen, dann LDPlayer neu starten und „Verbinden“.")
+                self.set_status("emu", "ADB aus", BAD)
+                return False
+            self.log("Schalte ADB-Debugging ein und starte LDPlayer neu ...")
+            self.ld.quit(index)
+            for _ in range(30):
+                if not self.ld.is_running(index):
+                    break
+                time.sleep(1)
+            time.sleep(2)  # LDPlayer writes its config while closing
         if not self.ld.is_running(index):
             self.log(f"Starte LDPlayer ({folder.name}, Instanz #{index}) ...")
             self.set_status("emu", "startet ...", WARN)
             self.ld.enable_root(index)  # only possible while stopped; needed for iptables
+            if self.ld.enable_adb(index):
+                self.log("ADB-Debugging in LDPlayer eingeschaltet.")
             self.ld.launch(index)
         else:
             self.set_status("emu", "verbinde ...", WARN)
@@ -1248,10 +1403,22 @@ class Launcher:
                 import shutil
                 shutil.rmtree(work, ignore_errors=True)
 
+    def adb_answers(self) -> bool:
+        """Quick check: does the running instance answer over adb right now?"""
+        run([self.ld.adb_exe, "start-server"], timeout=30)
+        ok, out = self.adb("shell", "echo", "ok", timeout=8)
+        return ok and "ok" in out
+
     def wait_boot(self, index) -> bool:
         run([self.ld.adb_exe, "start-server"], timeout=30)
-        end = time.time() + 240
+        start = time.time()
+        end = start + 240
+        hinted = False
         while time.time() < end:
+            if not hinted and time.time() - start > 60:
+                hinted = True
+                self.log("Warte noch auf den Emulator ... Falls das so bleibt: in LDPlayer Einstellungen → Sonstiges → "
+                         "ADB-Debugging: Lokale Verbindung öffnen, LDPlayer neu starten, dann „Verbinden“.")
             ok, out = self.adb("shell", "getprop", "sys.boot_completed", timeout=10)
             if ok and out.strip() == "1":
                 return True
@@ -1448,10 +1615,48 @@ class Launcher:
                 pass
         for proc in (self.mitm_proc, self.server_proc, self.backend_proc, self.ccauto_proc):
             self.stop_proc(proc)
-        if self.mitm_proc and self.ld and self.serial:
+        # kill anything still on our ports (a relay/proxy/backend reused from an earlier instance that
+        # stop_proc above does not own, e.g. "Proxy: laeuft (extern)"), so nothing keeps running
+        for port in (GAME_PORT, PROXY_PORT, BACKEND_PORT):
+            self._kill_port(port)
+        if self.ld is not None and self.serial:
+            try:
+                self.remove_redirects()  # no dead relay the emulator keeps redirecting to
+            except Exception:
+                pass
             # without our proxy a leftover proxy setting cuts the emulator off the internet
             self.adb("shell", "settings", "put", "global", "http_proxy", ":0", timeout=5)
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)  # guarantee no stray thread or child keeps the process alive
+
+    def _kill_port(self, port):
+        """Terminate whatever still LISTENs on this TCP port (orphaned relay/proxy/backend), not ourselves."""
+        try:
+            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                                 timeout=5, creationflags=NO_WINDOW).stdout
+        except Exception:
+            return
+        mypid = str(os.getpid())
+        pids = set()
+        for line in out.splitlines():
+            parts = line.split()
+            # a listening socket has no remote peer (0.0.0.0:0 / [::]:0); match on that, not the
+            # "LISTENING" state word, which is localized ("ABHOEREN" on German Windows) and would
+            # never match there -> an orphaned relay/proxy/backend would keep running after close.
+            if len(parts) >= 5 and parts[0] == "TCP" \
+                    and parts[1].rsplit(":", 1)[-1] == str(port) \
+                    and parts[2] in ("0.0.0.0:0", "[::]:0") and parts[-1].isdigit():
+                if parts[-1] not in (mypid, "0"):
+                    pids.add(parts[-1])
+        for pid in pids:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                               capture_output=True, timeout=5, creationflags=NO_WINDOW)
+            except Exception:
+                pass
 
     # --- backups of the save games (server/accounts) -----------------------------------------
 

@@ -89,6 +89,10 @@ BLOCK_LATE = False  # see Battle._run / _arm_all; off: LATE_TP5_FORMULAS covers 
 UNANSWERED_CROSSING = True  # a crossing nobody touched after (an ace, a kill) still counts
 LATE_CROSSING_BUFFS = False  # buffs counted in crossings: at the crossing (see Battle.received)
 DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equal windows)
+# skill column Probability (x10000, one value per skill level, the last one for higher levels): the skill runs only with
+# that chance once its conditions hold. Only 3 skills have it (Global and JP alike): 11062111 (1106 S2 "60% chance to
+# remove debuffs", 3000/4500/6000), 5100006 (7000) and 12162121 (1000). Up to 09.12.2026 the column was not read.
+PROBABILITY = True
 
 
 def _stag(skill: dict) -> int:
@@ -1673,6 +1677,15 @@ class Battle:
             return True
         return self._passes(skill, owner, ctx)
 
+    @staticmethod
+    def _lucky(skill: dict, level: int) -> bool:
+        """Roll the skill's Probability column (see PROBABILITY); True when it has none."""
+        chances = [p for p in _flat(skill.get("Probability")) if p != NONE]
+        if not chances:
+            return True
+        chance = chances[min(max(level, 1), len(chances)) - 1]
+        return random.random() * 10000 < chance
+
     def _run(self, skill: dict, owner: int, level: int, ctx: Ctx, check: bool = True) -> bool:
         sid = skill["ID"]
         if check:
@@ -1682,6 +1695,8 @@ class Battle:
             if need and self.energy.get(owner, 0) < need:
                 return False
             if not self._passes(skill, owner, ctx):
+                return False
+            if PROBABILITY and not self._lucky(skill, level):
                 return False
         for before in _flat(skill.get("BeforeSkill")):
             if before in SKILLS and self._chain_ok(SKILLS[before], owner, ctx):

@@ -48,6 +48,7 @@ except ImportError:
     import haikyuu_pb2 as P
 
 import ccai
+import moralecount  # morale point counter for the launcher (accounts/morale_status.json)
 
 logging.basicConfig(level=logging.DEBUG if os.environ.get("RELAY_DEBUG") else logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
                     handlers=[logging.StreamHandler(),
@@ -738,6 +739,7 @@ async def relay_session(client_r, client_w):
 
     tracker = MatchTracker()
     timer = TimeKeeper()
+    morale = moralecount.MoraleCounter()
     done = asyncio.Event()
 
     async def garena_to_client():
@@ -750,6 +752,8 @@ async def relay_session(client_r, client_w):
                 log.debug(f"  G->C 0x{mid:04X} f={flags:02X} {len(body)}B {body[:32].hex()}")
                 capture("G", mid, flags, body)
                 plain = garena.last_plain
+                if body:
+                    morale.feed(mid, body[1:])
                 if mid == MSG_CREATE:
                     timer.on_create(body)
                 if mid == MSG_MATCH:

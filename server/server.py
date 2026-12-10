@@ -16,6 +16,7 @@ import matches
 import edition  # noqa: E402  global / jp tables
 import missions
 import wire
+import moralecount  # morale point counter for the launcher (accounts/morale_status.json)
 from missions import Missions
 import starter
 from accounts import (
@@ -195,10 +196,12 @@ class GameClient:
         self.s2c_seed = self.decrypt_seed
         self.gid = 0
         self.logged_in = False
+        self.morale = moralecount.MoraleCounter()
 
     async def send_packet(self, msg_id: int, payload: bytes, encrypted: bool = True, compress: bool = False):
         command = (msg_id >> 8) & 0xFF
         action = msg_id & 0xFF
+        self.morale.feed(msg_id, payload)
         body = b"\x00" + payload
         flags = FLAG_ENCRYPT if encrypted else 0x00
         if compress:  # gzip of the whole body, as the real server sent large match data
@@ -219,6 +222,7 @@ class GameClient:
 
     async def send_raw(self, msg_id: int, flags: int, body: bytes):
         """Send a captured body as-is (already includes the leading 0x00, may be compressed)."""
+        self.morale.feed_body(msg_id, body, flags)
         bcc = calculate_bcc(body)
         if flags & FLAG_ENCRYPT:
             self.s2c_seed, seed_bytes = lcg_next(self.s2c_seed)
