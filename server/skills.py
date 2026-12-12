@@ -44,6 +44,10 @@ BOND_SELF_IS_MEMBERS = True
 QUICK_COUNTS_AS_RECEIVE = True
 LATE_TPS = ()  # experiment: TimePoints checked after the touch
 TP_ORDER = False
+# Target 28 (players with a skill of tag arg) also reaches the bench: Garena CC captures (Aone After-School 51033131,
+# R2 51035221/31) show the buff on bench players with a block skill too, not only on the court. 7 cards use it
+# (1112, 5103, 5104, 5603, 5702, 5801, 5902). False: court only, as up to 12.12.2026.
+T28_BENCH = True
 NO_TARGET_NO_BUFF = True
 OWN_MARK_SKIP = False
 SKILL_TAG_ZERO = True  # a tag condition without a number means tag 0 (Power Attack), not "any tag"
@@ -1540,8 +1544,9 @@ class Battle:
         if code in (14, 31):  # players on our court with a debuff (14: one of them)
             pool = [p for p in on(team) if any(_num(b.row.get("BuffType2")) == 1 for b in self._active(p))]
             return P_(pool[:1] if code == 14 else pool)
-        if code == 28:  # own on-court players with a skill of tag arg
-            return P_([p for p in on(team)
+        if code == 28:  # own players with a skill of tag arg; with T28_BENCH also those on the bench
+            pool = self.members(team) if T28_BENCH else on(team)
+            return P_([p for p in pool
                        if any(_stag(sk) == arg for sk, _ in self.skills.get(p, []))])
         if code == 106:
             return [("t", team)]
