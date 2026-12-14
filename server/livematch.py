@@ -157,6 +157,8 @@ class LiveMatch:
         self.global_frame = 0  # sum of the last frames of earlier rallies
         self.order = 0
         self.last = None  # frames of the current rally (resent on hand serve / skill inputs)
+        self.built = None  # rallygen frames of the current rally as last sent (before the ids are set)
+        self.cut = 0  # local frame the client showed when the user's last input came
         self.over = False
         self.inputs: dict = {}  # user inputs for the current rally
         self.windows: list[tuple[int, int]] = []  # (ultimate window index, local frame) of the last build
@@ -222,6 +224,7 @@ class LiveMatch:
         (hand serve, ultimate, morale skill) can re-simulate it, as Garena's server did."""
         self.rally_no += 1
         self.inputs = {}
+        self.built, self.cut = None, 0
         self.seed = random.getrandbits(32)
         self.ai_swaps = [(HOST, on, off) for on, off in self.policy.substitutions()] if self.policy else []
         self.pending_subs += self.ai_swaps
@@ -330,6 +333,7 @@ class LiveMatch:
         """0x0307 hand serve / 0x030A ultimates / 0x030B morale skill: replay the rally with it."""
         if msg_id == 0x0307:
             m = P.PVPHandleServeC2S.FromString(body)
+            self.cut = max(self.cut, m.base.frame_index)
             self.inputs["hand"] = m.result or 2
             self.inputs["area"] = m.s_index  # side the serve goes to (engine.HAND_AREA_X)
         elif msg_id == 0x030A:
@@ -350,9 +354,14 @@ class LiveMatch:
             self.input_note = f"ult request frame {frame}, windows {self.windows} -> {idx}"
             if idx is not None:
                 self.inputs.setdefault("ults", {})[idx] = [(v.player_id, v.skill_id) for v in m.values]
+                # the client waits at the window: everything up to it (or the frame it named) is shown
+                self.cut = max(self.cut, frame, dict(self.windows).get(idx, 0))
+            else:
+                self.cut = max(self.cut, frame)
         elif msg_id == 0x030B:
             m = P.PVPMoraleSkillC2S.FromString(body)
             self.inputs["morale"] = m.hit_index
+            self.cut = max(self.cut, m.base.frame_index)
         return self._play()
 
     def _play(self) -> list[bytes]:
@@ -391,6 +400,10 @@ class LiveMatch:
             built, length = rallygen.build(court, self.serve, touches, self.global_frame, start,
                                            played.start, played.end)
             self.windows = [(t.window[0], t.window_frame) for t in touches if t.window]
+            # the replay goes on from where the client shows the players (no teleporting into a block or
+            # a skill animation): the frames up to the input stay as sent, later runs start from there
+            built = rallygen.continuity(built, self.global_frame, self.built if self.inputs else None, self.cut)
+            self.built = built
             rally = Rally(built, False)
             rally.length = length
             shift = 0

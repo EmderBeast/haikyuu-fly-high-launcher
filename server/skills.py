@@ -194,6 +194,14 @@ RESONANCE = {r["ID"]: r for r in _load("resonanceskilldetail")} if (CFG / "reson
 COACHBUFF = {r["ID"]: r for r in _load("coachbuff")} if (CFG / "coachbuff.json").exists() else {}
 PLAYERS = {r["ID"]: r for r in _load("playerlist")} if (CFG / "playerlist.json").exists() else {}
 TRAMMEL = {r["ID"]: r for r in _load("trammel")} if (CFG / "trammel.json").exists() else {}
+# 12.12.2026: Shirabu BB (5205) R4 exit buff 52055421 (+40 % Strength/Spirit when his S3 ends the awakening, AfterSkill
+# of 52053121). The table checks SkillResonanceNumber >= 10 (= R4); Garena gave it at every step up to 11.12.2026 and from
+# R2 (TotalLevel 6) on since 12.12.2026 (the user). The removal 52055431 stays in the R4 step. None = as the table.
+SHIRABU_R4_FROM = 6
+if SHIRABU_R4_FROM is not None and 52055421 in SKILLS:
+    for _t in SKILLS[52055421].get("Trigger") or []:
+        if _t.get("Key") == "SkillResonanceNumber":
+            _t["Value"] = SHIRABU_R4_FROM
 # school bonds: line-up bond ids under 100 are schools (schoolinfoconfig ID), their bond row is
 # TrammeIsSchool (11 -> 1072: four Karasuno players of its CharacterID list)
 SCHOOL_BOND = ({r["ID"]: _num(r.get("TrammeIsSchool")) for r in _load("schoolinfoconfig")}

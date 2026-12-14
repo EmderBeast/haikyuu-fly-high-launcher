@@ -133,11 +133,16 @@ def child_cmd(*args):
 
 def find_base(argv) -> Path:
     if "--base" in argv:
-        return Path(argv[argv.index("--base") + 1]).resolve()
+        given = Path(argv[argv.index("--base") + 1]).resolve()
+        # a shortcut can keep an old --base after the folder moved (e.g. D:\2nd Brain\HFH -> D:\HFH): then
+        # server and proxy script are missing, so fall back to searching instead of using the dead folder
+        if (given / "server" / "server.py").exists():
+            return given
     start = Path(sys.executable if FROZEN else __file__).resolve().parent
     for d in [start, *start.parents]:
-        if (d / "server" / "server.py").exists():
-            return d
+        for cand in (d, d / "game-capture-setup"):
+            if (cand / "server" / "server.py").exists():
+                return cand
     return start
 
 
@@ -1449,6 +1454,16 @@ class Launcher:
 
     def setup_network(self):
         """adb reverse, CA certificate and HTTP proxy (needed in both modes)."""
+        if not port_in_use(PROXY_PORT):
+            # no proxy on the PC: an emulator proxy pointing at it would cut the game off the internet
+            # ("Login failed" on the official Garena server), so make sure none is set
+            self.adb("shell", "settings", "put", "global", "http_proxy", ":0", timeout=5)
+            self.log(f"Proxy (Port {PROXY_PORT}) läuft nicht – Emulator-Proxy entfernt, damit der Login geht.")
+            if self.settings.get("mode") == "garena" and not (self.ccai_on() or self.timer_stopped()):
+                self.set_status("emu", "verbunden (ohne Proxy)", WARN)
+                return True  # official Garena needs neither proxy nor redirect
+            self.set_status("emu", "Proxy fehlt", BAD)
+            return False
         for port in (GAME_PORT, PROXY_PORT):
             ok, out = self.adb("reverse", f"tcp:{port}", f"tcp:{port}")
             if not ok:

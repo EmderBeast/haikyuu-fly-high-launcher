@@ -883,3 +883,230 @@ def build(court: Court, serve_team: int, touches: list[Touch], g: int, start: di
     _skills(e, *skill_end)
     out = [frames[i] for i in sorted(frames) if i <= end_frame]  # runs back after the end are dropped
     return out, end_frame
+
+
+# ---------------------------------------------------------------- continuity (no teleporting players)
+
+JUMP_TOL = 0.05  # m a command may start away from where the client shows the player
+
+
+def _key_profile(mc) -> tuple:
+    """(v, acc, dec, t1, t2, t3) of a run from its velocity keys (0,0) (t1,v) (t2,v) (t3,0)."""
+    ks = list(mc.velocity_curve.frames)
+    if len(ks) < 4:
+        return None
+    t1, t2, t3, v = ks[1].time, ks[2].time, ks[3].time, ks[1].value
+    return v, v / max(t1, 1e-6), v / max(t3 - t2, 1e-6), t1, t2, t3
+
+
+class _Shown:
+    """What the client shows for one player: his current command and where it takes him."""
+    __slots__ = ("kind", "g0", "g1", "it", "pos")
+
+    def __init__(self, pos=None):
+        self.kind, self.g0, self.g1, self.it, self.pos = "stand", 0, 0, None, pos
+
+    def at(self, g: int):
+        if self.kind == "run":
+            return _where(self.it, g)
+        if self.kind == "anim":
+            (x0, z0), (x1, z1) = self.it
+            u = max(0.0, min((g - self.g0) / max(self.g1 - self.g0, 1), 1.0))
+            return x0 + (x1 - x0) * u, z0 + (z1 - z0) * u
+        return self.pos
+
+    def end(self):
+        if self.kind == "run":
+            return self.it["p1"]
+        if self.kind == "anim":
+            return self.it[1]
+        return self.pos
+
+    def follow(self, p, gpos=None):
+        """Take over the command of player entry p (gpos = its global frame for standbys)."""
+        cd = p.curve_data
+        if cd.curve_type == P.MOVE_CURVE:
+            mc = cd.move_curve_data
+            b = mc.bezier
+            prof = _key_profile(mc)
+            p0, p1 = (b.p0.x, b.p0.y), (b.p1.x, b.p1.y)
+            if prof is None:
+                self.kind, self.pos = "stand", p1
+                return
+            self.kind, self.g0, self.g1 = "run", cd.start_frame, cd.end_frame
+            # _where counts in local frames from "s": use global frames with s = start
+            self.it = {"s": cd.start_frame, "prof": prof, "dist": math.hypot(p1[0] - p0[0], p1[1] - p0[1]),
+                       "p0": p0, "c": (b.c0.x, b.c0.y), "p1": p1}
+        elif cd.anim_curve_data.anim_name:
+            name = cd.anim_curve_data.anim_name
+            ex, ez = end_offset(name)
+            face = 1.0 if team_of(p.player_id) == HOST else -1.0
+            x, z = p.position.x, p.position.z
+            self.kind, self.g0, self.g1 = "anim", cd.start_frame, cd.end_frame
+            self.it = ((x, z), (x + ex * face, z + ez * face))
+        else:
+            self.kind, self.pos = "stand", (p.position.x, p.position.z)
+
+    def busy_until(self) -> int:
+        return self.g1 if self.kind == "anim" else 0
+
+
+def _set_run(p, x0: float, z0: float, g0: int, frames_avail: int):
+    """Rewrite run entry p to leave from (x0, z0) at global frame g0, done within frames_avail."""
+    cd = p.curve_data
+    mc = cd.move_curve_data
+    x1, z1 = mc.bezier.p1.x, mc.bezier.p1.y
+    dist = math.hypot(x1 - x0, z1 - z0)
+    fwd = 1.0 if team_of(p.player_id) == HOST else -1.0
+    _vec(p.position, x0, 0.0, z0)
+    mc.bezier.p0.x, mc.bezier.p0.y = x0, z0
+    del mc.velocity_curve.frames[:]
+    cd.start_frame = g0
+    if dist < 0.05:
+        mc.bezier.c0.x, mc.bezier.c0.y = x0, z0
+        for time, value in ((0, 0.0), (0.02, 0.5), (0.04, 0.5), (0.06, 0.0)):
+            k = mc.velocity_curve.frames.add()
+            k.time, k.value = time, value
+        cd.end_frame = g0 + 1
+        return cd.end_frame
+    kind, style_v = _move_type((x1 - x0) * fwd, (z1 - z0) * fwd)
+    v, acc, dec, style = _profile(dist, style_v, max(frames_avail, 2) / FPS)
+    if not style:
+        kind = RUN
+    t1 = v / acc
+    t2 = t1 + max(dist - v * (v / (2 * acc) + v / (2 * dec)), 0) / v
+    t3 = t2 + v / dec
+    if kind == RUN:
+        mc.bezier.c0.x, mc.bezier.c0.y = x0, z0 + 0.5 * fwd
+    else:
+        mc.bezier.c0.x, mc.bezier.c0.y = x0 + (x1 - x0) * 0.02, z0 + (z1 - z0) * 0.02
+    for time, value, tin, tout in ((0, 0, 0, acc), (t1, v, acc, 0), (t2, v, 0, -dec), (t3, 0, -dec, 0)):
+        k = mc.velocity_curve.frames.add()
+        k.time, k.value, k.in_tangent, k.out_tangent = time, value, tin, tout
+    mc.move_type = kind
+    mc.end_forward.z = fwd
+    cd.end_frame = g0 + max(round(t3 * FPS), 1)
+    return cd.end_frame
+
+
+def continuity(frames: list, g: int, shown: list | None = None, cut: int = 0) -> list:
+    """Make every player's runs and animations start where the client shows him.
+
+    A user input (ultimate, morale skill, hand serve) replays the rally with the engine: the new rally can
+    plan other runs before the input frame than the version the client has been playing, and its later
+    runs and animations then start from spots the player never reached - the client puts him there at
+    once (players teleporting to a block or into their skill animation). Garena's own rallies never do
+    that. Here the client's view up to `cut` (local frame) is the one already sent (`shown`); from then
+    on each run leaves from where the player is, and an animation that starts somewhere else gets a run
+    to its spot first (or, without time for one, starts where the player is).
+    Also run without `shown` for a fresh rally, where it only touches a command that would jump."""
+    new = {f.frame_index: f for f in frames}
+    out = {}
+    track: dict[int, _Shown] = {}
+    if shown:
+        for f in shown:
+            if f.frame_index > cut:
+                continue
+            c = P.FrameData()
+            c.CopyFrom(f)
+            out[f.frame_index] = c
+            for p in f.player_data:
+                if p.clear_curve:
+                    track[p.player_id] = _Shown()
+                    continue
+                track.setdefault(p.player_id, _Shown()).follow(p)
+    else:
+        cut = 0
+    for i in sorted(new):
+        if i <= cut and shown:
+            continue
+        out[i] = new[i]
+
+    def frame(i: int):
+        if i not in out:
+            out[i] = P.FrameData(frame_index=i)
+        return out[i]
+
+    if shown:
+        # a run the replay starts before the cut (the client never gets it) is still on after it: it
+        # starts again right after the cut, from where the client shows the player
+        active = {}
+        for i in sorted(new):
+            if i > cut:
+                break
+            for p in new[i].player_data:
+                active[p.player_id] = p
+        for pid, p in active.items():
+            cd = p.curve_data
+            if p.clear_curve or cd.curve_type != P.MOVE_CURVE or cd.end_frame <= g + cut + 1:
+                continue
+            r = frame(cut + 1).player_data.add()
+            r.CopyFrom(p)
+            here = track[pid].at(g + cut + 1) if pid in track else None
+            if here is None:
+                here = (cd.move_curve_data.bezier.p0.x, cd.move_curve_data.bezier.p0.y)
+            _set_run(r, here[0], here[1], g + cut + 1, cd.end_frame - (g + cut + 1))
+
+    stands: dict[int, list] = {}  # player -> his standby entries (frame, entry) since his last command
+    # walk the commands after the cut in time order, player by player
+    for i in sorted(k for k in list(out) if k > cut):
+        f = out[i]
+        entries = list(f.player_data)
+        for p in entries:
+            pid = p.player_id
+            tr = track.setdefault(pid, _Shown())
+            if p.clear_curve:
+                track[pid] = _Shown()
+                continue
+            cd = p.curve_data
+            if cd.curve_type == P.MOVE_CURVE:
+                gs = cd.start_frame
+                here = tr.at(gs) if tr.pos is not None or tr.kind != "stand" else None
+                if tr.kind == "anim" and gs < tr.g1:  # a run never cuts into his animation
+                    here = tr.end()
+                    gs = tr.g1
+                if here is not None:
+                    b = cd.move_curve_data.bezier
+                    if math.hypot(b.p0.x - here[0], b.p0.y - here[1]) > JUMP_TOL or gs != cd.start_frame:
+                        _set_run(p, here[0], here[1], gs, max(cd.end_frame - gs, 2))
+                stands[pid] = []
+                tr.follow(p)
+            elif cd.anim_curve_data.anim_name:
+                gs = cd.start_frame
+                here = tr.at(gs) if tr.pos is not None or tr.kind != "stand" else None
+                spot = (p.position.x, p.position.z)
+                if here is not None and math.hypot(spot[0] - here[0], spot[1] - here[1]) > JUMP_TOL:
+                    # a run to the animation's spot, from his next free frame after the cut
+                    s = max(cut + 1, tr.busy_until() - g, tr.g0 - g + 1, 0)
+                    room = gs - g - s
+                    start_at = tr.at(g + s)
+                    d = math.hypot(spot[0] - start_at[0], spot[1] - start_at[1])
+                    if room >= 2 and d / (room / FPS) <= MAX_RUN:
+                        r = frame(s).player_data.add()
+                        r.player_id = pid
+                        r.state = P.PLAYER_MOVE
+                        r.curve_data.curve_type = P.MOVE_CURVE
+                        r.curve_data.move_curve_data.bezier.p1.x = spot[0]
+                        r.curve_data.move_curve_data.bezier.p1.y = spot[1]
+                        r.curve_data.end_frame = gs
+                        _set_run(r, start_at[0], start_at[1], g + s, room)
+                        tr.follow(r)
+                        # his standbys after the run's start belonged to the old plan: they would stop it
+                        for fi, e in stands.get(pid, []):
+                            if fi >= s:
+                                _drop([(out[fi], e)])
+                    else:  # no time for a run: the animation starts where he is
+                        _vec(p.position, here[0], 0.0, here[1])
+                stands[pid] = []
+                tr.follow(p)
+            else:  # standby: he stands where his last command left him
+                gi = g + i
+                if tr.kind == "run" and gi < tr.g1:
+                    end = tr.end()
+                else:
+                    end = tr.at(gi) if (tr.pos is not None or tr.kind != "stand") else None
+                if end is not None and math.hypot(p.position.x - end[0], p.position.z - end[1]) > JUMP_TOL:
+                    _vec(p.position, end[0], 0.0, end[1])
+                stands.setdefault(pid, []).append((i, p))
+                tr.follow(p)
+    return [out[i] for i in sorted(out)]
