@@ -184,7 +184,7 @@ def make_specialty(inst: int, conf: int, level: int, main: int, vices) -> bytes:
 def _max_train_skills(f: list) -> list:
     """A card's fields with every training step done (train = last step of table train) and every skill at its
     top level (skilllist ids <card><skill><level>, e.g. 3101101 -> 3101103), training skills included, so the
-    four skill levels add up for the highest resonance tier (Emre 28.11.: max training and resonance)."""
+    four skill levels add up for the highest resonance tier (Emder 28.11.: max training and resonance)."""
     conf = wire.get(f, 3, 0)
     steps = [k % 10 for k in gameconfig.TRAIN if k // 10 == conf]
     if steps:
@@ -224,7 +224,7 @@ def _apply(acc, action: dict) -> list[str]:
             done.append(f"{n} Trainingslager-Stufen geschafft (Funktionen frei)")
     if action.get("challenges") and gameconfig.AVAILABLE:
         # the players' achievements (playerlist.PlayerChallengeTask, TaskType 20, Honor Info > Achievements)
-        # of every owned character finished, so they can be claimed like earned ones (Emre 28.11.)
+        # of every owned character finished, so they can be claimed like earned ones (Emder 28.11.)
         import accounts
         n = 0
         for conf in sorted(acc.owned_conf_ids()):
@@ -451,7 +451,7 @@ LIVE = False  # set by the running server (server.main); offline tests keep the 
 
 def _creative_key() -> str:
     """Admin flag of the full creative set: once per edition, so the JP tables' extra cards, memories and
-    profile items come the first time an account logs in under "jp" (Emre: "bei JP soll alles drin sein")."""
+    profile items come the first time an account logs in under "jp" (Emder: "bei JP soll alles drin sein")."""
     import edition
     return "creative_jp" if edition.NAME == "jp" else "creative"
 

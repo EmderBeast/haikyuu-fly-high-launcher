@@ -1135,7 +1135,7 @@ def patch_pack(client, body: bytes) -> bytes:
 # 0x2306 HomeIndoorAreaLevelUpC2S{1=area_id 2=deletes} (HomesteadMessageHandler::RequestIndoorAreaUpgrade).
 # The client (OnReceivedAreaUpgrade) removes the furniture in `deletes`, sets the area to level_id, takes
 # `comfort` as the new comfort and opens HomesteadUpgradeSuccessView for level_id. Before, the server only
-# sent an empty reply (level_id 0): the success banner stayed on screen (Emre, new account, lobby Lv.1 -> 2).
+# sent an empty reply (level_id 0): the success banner stayed on screen (Emder, new account, lobby Lv.1 -> 2).
 # Rule (homesteadindoorlevel): the next row of the area (Level + 1) needs base level >= HomesteadLevel and
 # costs UnlockSource [8, item, 16, number]. Assumptions (no capture): comfort does not change, an area
 # without a row in the HomeInfo starts at level 0 (unlocking = level 1), refused -> err FAILED.
@@ -1195,7 +1195,7 @@ async def handle_outdoor_expand(client, pb: bytes):
 # 0x2303 HomeLevelUpC2S{} (HomesteadMessageHandler::RequestHomeLevelUp, upgrade pop-up with isBaseUpgrade).
 # The client (OnReceivedHomeLevelUp) takes level and comfort from HomeLevelUpS2C{err, level, comfort} and opens
 # HomesteadUpgradeSuccessView for that level. Before, the server sent an empty reply (level 0): the success
-# banner showed a room text and could not be closed, and the base stayed at its level (Emre 28.11.2026).
+# banner showed a room text and could not be closed, and the base stayed at its level (Emder 28.11.2026).
 # From the client: the button only asks when HomesteadBaseData.NextLevelConfig (homesteadlevel row level + 1,
 # none above the highest level) exists, and the pop-up shows that row's LevelUpConsume [8, item, 16, number] as
 # the cost. Assumptions (no capture): the cost is that row's LevelUpConsume; the comfort is the new level's

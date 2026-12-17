@@ -97,7 +97,7 @@ async def main():
     await server.handle_task_one_key(c, request((missions.WEEKLY, 0)))
     check("weeklies claimed", all(acc.task_state(t) == accounts.TASK_OVER for t in weekly))
 
-    # Quick Claim also opens the activity chests the new points reach (Emre 28.11.2026)
+    # Quick Claim also opens the activity chests the new points reach (Emder 28.11.2026)
     m = c.missions
     daily_chests = sorted((r.get("Active") or 0, cid) for cid, r in gameconfig.ACTIVITY_CHESTS.items() if r.get("Type") == 1)
     reached = [cid for need, cid in daily_chests if need <= m.activation["daily"]]

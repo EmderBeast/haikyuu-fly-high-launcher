@@ -1,6 +1,6 @@
 """
 Admin Mode: load the four best teams of the Fly High Hub ("Beste Teams": against Receive, Power, Quick and Block,
-JP = every character, Global = the Global characters) 1:1 into an account (Emre 28.11.2026).
+JP = every character, Global = the Global characters) 1:1 into an account (Emder 28.11.2026).
 
 Data: data/best_teams.json, written by tools/hub_best_teams.js from the Hub's src/ui.js (BEST_B_<JP|G>_<R|P|Q|B>).
 Queue entry {"best_teams": {"edition": "jp" | "global", "focus": "receive" | "power" | "quick" | "block"}},

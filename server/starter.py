@@ -48,7 +48,7 @@ def baseline_for(gid: int) -> Baseline:
     return CAPTURED if gid in owner_gids() else Baseline(starter_sync(gid))
 
 
-# Garena's start for a new account (Emre's new guest account, 28.11.2026, line-up screenshots of
+# Garena's start for a new account (Emder's new guest account, 28.11.2026, line-up screenshots of
 # stages 1-1 and 1-2): Hinata's middle school Yukigaoka, all level 1, no libero, in this line-up order
 # (place 1-6): Izumi S, Mori WS, Hinata MB, Suzuki OP, Sekimukai WS, Kawashima MB. The story's lent
 # players stand in for the first one with their position (1-1 Sugawara for Izumi, 1-2 Tanaka for Mori).

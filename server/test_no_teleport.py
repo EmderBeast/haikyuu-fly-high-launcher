@@ -1,6 +1,6 @@
 """Players never teleport: every run and animation starts where the client shows the player, also after a
 user input (ultimate, morale skill) replays the rally - the client keeps what it showed up to the input
-and goes on with the new frames from there (Emre 14.12.2026: players jumped into blocks and skills)."""
+and goes on with the new frames from there (Emder 14.12.2026: players jumped into blocks and skills)."""
 import collections
 import random
 

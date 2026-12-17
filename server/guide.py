@@ -31,7 +31,7 @@ def done(gid: int, acc) -> list[int]:
 
 
 def _creative(acc) -> bool:
-    """Accounts in creative mode (own server, admin mode for everyone) skip the whole tutorial (Emre 28.11.)."""
+    """Accounts in creative mode (own server, admin mode for everyone) skip the whole tutorial (Emder 28.11.)."""
     flags = getattr(acc, "admin_flags", None) or {}
     return bool(flags.get("creative") or flags.get("creative_jp"))
 
@@ -72,7 +72,7 @@ def forced_draw(gid: int, acc, count: int) -> list[int]:
 
 def repair(gid: int, acc) -> bool:
     """An account that did the guided recruit before forced_draw existed has group 3 done but no card
-    1140, and group 4 (level 1140 to 4) never ends (Emre 28.11.: "Level Up +3" pressed on and on).
+    1140, and group 4 (level 1140 to 4) never ends (Emder 28.11.: "Level Up +3" pressed on and on).
     Such an account gets the card at login. True when it was added."""
     if acc.b is accounts.CAPTURED or RECRUIT_GROUP not in done(gid, acc):
         return False

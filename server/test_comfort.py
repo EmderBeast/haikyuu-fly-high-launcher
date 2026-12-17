@@ -92,7 +92,7 @@ async def main():
     order = await ask(c)
     check("the next day it is given again", 0x0404 in order and c.account.get_currency(117) - coins == want[117])
 
-    # level pack (Emre 28.11.2026: claiming the Level Pack Lv.1 put the daily pack back to claimable)
+    # level pack (Emder 28.11.2026: claiming the Level Pack Lv.1 put the daily pack back to claimable)
     await ask(c)  # take today's daily pack
     daily_due = homestead.entry(c)["comfort_next"]
     base_mask = P.HomeInfoS2C.FromString(c.account.b.pb("0x2301")).base_info.comfort_level_rewarded

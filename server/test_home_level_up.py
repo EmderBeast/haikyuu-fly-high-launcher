@@ -1,4 +1,4 @@
-"""Offline test of the base level up (0x2303 HomeLevelUpC2S, see homestead.handle_home_level_up): Emre's
+"""Offline test of the base level up (0x2303 HomeLevelUpC2S, see homestead.handle_home_level_up): Emder's
 new account (28.11.2026) got an empty reply, the success banner could not be closed and the base stayed Lv.1.
 Temporary accounts, no port.
   python test_home_level_up.py
@@ -49,7 +49,7 @@ async def main():
     c.account = accounts.Account(991001, accounts.CAPTURED)
     c.missions = Missions(c.account)
     d = homestead.entry(c)
-    # as Emre's new account: base Lv.1, comfort 70 (basic 60 + a table 10)
+    # as Emder's new account: base Lv.1, comfort 70 (basic 60 + a table 10)
     d["level"], d["comfort"] = 1, 70
     cost = homestead.HOME_LEVELS[2]["LevelUpConsume"]
     item, number = cost[1], cost[3]

@@ -872,7 +872,7 @@ async def mission_event(client: GameClient, code: int, amount: int = 1, params: 
 
 async def claim_tasks(client: GameClient, task_ids: list[int], open_chests: bool = False) -> list[int]:
     """Claim completed missions: credit taskdepotconfig rewards, book activity points, send TaskChange.
-    open_chests (Quick Claim, Emre 28.11.2026): afterwards also open every activity chest (20/40/.../100) of the
+    open_chests (Quick Claim, Emder 28.11.2026): afterwards also open every activity chest (20/40/.../100) of the
     claimed missions' kind (daily -> chest type 1, weekly -> 6) that the points now reach, in the same pop-up."""
     acc, m = client.account, client.missions
     claimed, rewards = [], []
@@ -1341,7 +1341,7 @@ async def handle_task_yc_receive(client: GameClient, pb_data: bytes):
 
 async def handle_task_one_key(client: GameClient, pb_data: bytes):
     """0x0E05 TaskReceiveOneKeyC2S: claim every completed mission of the named kinds, then the activity chests
-    the new points reach (Emre's wish 28.11.2026; no Garena capture of 0x0E05 shows whether Garena does it)."""
+    the new points reach (Emder's wish 28.11.2026; no Garena capture of 0x0E05 shows whether Garena does it)."""
     await claim_tasks(client, one_key_tasks(client.account, pb_data), open_chests=True)
     await client.send_packet(0x0E05, b"")
 
@@ -1799,7 +1799,7 @@ async def handle_flag_set(client: GameClient, pb_data: bytes):
     # the client keeps the switches in infoData.flags, which only NotifyFlagsS2C (0x0403) sets
     # (GamerBasicMessageHandler.OnFlagsChanged); the reply only fills changeFlags for the prompt
     # (OnFlagSet, AutoFightViewLogic.UpdateViewModel reads Match.GetIsAutoSkill). Without the push every
-    # tap asked for "on" again and auto play never switched in the client (Emre 28.11.2026)
+    # tap asked for "on" again and auto play never switched in the client (Emder 28.11.2026)
     await client.send_packet(MSG_FLAGS, wire.build([(1, 0, acc.flags or 0)]))
     await client.send_packet(0x0203, rep.SerializeToString())
 
@@ -1853,7 +1853,7 @@ def strip_assist(acc) -> list[bytes]:
 async def clear_assist(client: GameClient):
     """A story stage's lent character (TeamFormation.assist_position) plays that one match only: after
     the result it leaves the saved line-ups, and the client gets them again (0x0B03), so the next
-    stage's lent character takes its place (Emre 28.11.: Tanaka announced for 1-2, Sugawara still shown)."""
+    stage's lent character takes its place (Emder 28.11.: Tanaka announced for 1-2, Sugawara still shown)."""
     changed = strip_assist(client.account)
     if not changed:
         return

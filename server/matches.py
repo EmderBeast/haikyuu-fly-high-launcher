@@ -696,7 +696,7 @@ def add_assist(team: P.PVPTeamInfo, acc, args: P.PVPRoomArgs, row: dict, now: in
     ap = form.assist_position if form is not None and form.HasField("assist_position") else None
     players = team.formation.players
     court = min(7, len(players))
-    # where the line-up shows it (Emre 28.11.: everyone starts where the line-up has him): the card it
+    # where the line-up shows it (Emder 28.11.: everyone starts where the line-up has him): the card it
     # stands in for, else the slot the client names, else slot 0 (the client shows it on the serve place)
     idx = None
     if ap is not None and ap.old_inst_id:
