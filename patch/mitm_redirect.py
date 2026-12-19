@@ -5,12 +5,19 @@ The emulator's HTTP(S) traffic goes through this proxy (launcher.py sets it up).
 The game's TCP connection (port 10104) is redirected to the private server by
 an iptables rule inside the emulator, not by this proxy. This addon only:
 
-- logs requests to Garena / the (shut down) CDN dl-hiq.garena.com,
+- logs requests to Garena / the (shut down) CDN dl-hiq.garena.com (in "private" mode the only host
+  whose TLS it opens: the client fetches bundles.list over HTTPS; everything else, and everything in
+  "garena" mode, passes through encrypted),
 - downloads the CDN's .ab bundles itself (with retries and resume, the CDN often breaks off big
   files; checked against the md5 in bundles.list) into patch/cdn-cache/ and answers the game from
   there; later downloads come from the cache,
 - in "private" mode, rewrites the old hardcoded game server IP in Garena auth
-  responses to 127.0.0.1 (reaches the PC via `adb reverse tcp:10104`).
+  responses to 127.0.0.1 (reaches the PC via `adb reverse tcp:10104`),
+- in "private" mode, hands the client hotfix.ab with the real-money lock (patch/nopay/<md5 of the
+  original>.ab, built by patch/patch_nopay.py): bundles.list gets the patched md5 / size, the download is
+  answered from that file. A paid button then shows "Currently Unavailable" instead of opening Google Play /
+  the Garena payment. In "garena" mode the list stays as it is, the client sees the original md5 again and
+  downloads the original.
 
 In "garena" mode everything passes through unchanged. The mode is read from the
 launcher's settings file (HFH_SETTINGS env var, default
@@ -40,6 +47,9 @@ CDN_HOSTS = ["dl-hiq.garena.com"]
 CDN_CACHE = Path(os.environ.get("HFH_CDN_CACHE") or Path(__file__).parent / "cdn-cache")
 LOCKS: dict[Path, asyncio.Lock] = {}  # one download per file, parallel requests wait for it
 EXPECTED: dict[str, str] = {}  # md5 per bundle from the CDN's bundles.list ("Bundle/x/y.ab" -> md5)
+NOPAY_DIR = Path(__file__).parent / "nopay"  # <md5 of Garena's hotfix.ab>.ab = the same file with the payment lock
+NOPAY_BUNDLE = "Bundle/hotfix.ab"
+_nopay = {"file": None}  # the locked hotfix.ab the last private-mode bundles.list announced
 
 SETTINGS = Path(os.environ.get("HFH_SETTINGS") or
                 Path(os.environ.get("LOCALAPPDATA", Path.home())) / "HFH-Launcher" / "settings.json")
@@ -47,7 +57,11 @@ _cache = {"mtime": None, "mode": "private"}
 
 
 def tls_clienthello(data: tls.ClientHelloData) -> None:
-    data.ignore_connection = True
+    # Private mode only: the CDN is opened (the client fetches bundles.list over HTTPS; without this
+    # the real-money lock never reaches it). Everything else, and everything in "garena" mode,
+    # passes through untouched.
+    sni = data.client_hello.sni or ""
+    data.ignore_connection = mode() != "private" or not any(sni.endswith(h) for h in CDN_HOSTS)
 
 
 def mode() -> str:
@@ -114,6 +128,54 @@ def _fetch_once(url: str, dest: Path, agent: str) -> bool:
     return False
 
 
+def _bundle_name(flow: http.HTTPFlow) -> str | None:
+    """'Bundle/x.ab' of a CDN bundle download (the path is url-encoded in the last segment), else None."""
+    if flow.request.method != "GET" or not any(c in flow.request.pretty_host for c in CDN_HOSTS):
+        return None
+    path = unquote(flow.request.path.split("?")[0])
+    if "/Hotfix/Patch/" not in "/" + path.lstrip("/") or "/Bundle/" not in path:
+        return None
+    return "Bundle/" + path.split("/Bundle/", 1)[1]
+
+
+def _nopay_list(flow: http.HTTPFlow) -> None:
+    """Private mode: announce the locked hotfix.ab in bundles.list (md5 / size), if one is built for the
+    client's hotfix.ab; the client then downloads it (answered by _serve_nopay)."""
+    _nopay["file"] = None
+    if mode() != "private":
+        return
+    text = flow.response.content.decode("utf-8", errors="replace")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)
+    for i, line in enumerate(lines):
+        cols = line.split("\t")
+        if len(cols) < 3 or cols[0] != NOPAY_BUNDLE:
+            continue
+        locked = NOPAY_DIR / f"{cols[1]}.ab"
+        if not locked.is_file():
+            print(f"[HFH-NOPAY] WARNUNG: keine Echtgeld-Sperre für hotfix.ab {cols[1]} (neue Spielversion?) -"
+                  f" patch/patch_nopay.py neu laufen lassen. Bis dahin können Bezahl-Knöpfe echtes Geld abbuchen!")
+            return
+        data = locked.read_bytes()
+        cols[1], cols[2] = hashlib.md5(data).hexdigest(), str(len(data))
+        lines[i] = "\t".join(cols)
+        _nopay["file"] = locked
+        flow.response.content = nl.join(lines).encode("utf-8")
+        print(f"[HFH-NOPAY] bundles.list: hotfix.ab mit Echtgeld-Sperre ({cols[1]})")
+        return
+
+
+def _serve_nopay(flow: http.HTTPFlow) -> bool:
+    """Private mode: answer the download of hotfix.ab with the locked file announced in bundles.list."""
+    locked = _nopay["file"]
+    if locked is None or mode() != "private" or _bundle_name(flow) != NOPAY_BUNDLE:
+        return False
+    data = locked.read_bytes()
+    flow.response = http.Response.make(200, data, {"Content-Type": "application/octet-stream"})
+    print(f"[HFH-NOPAY] hotfix.ab mit Echtgeld-Sperre ausgeliefert ({len(data)} Bytes)")
+    return True
+
+
 def _fix_list(flow: http.HTTPFlow) -> None:
     """bundles.list: note the md5 of every bundle, downloads from the CDN are checked against it."""
     text = flow.response.content.decode("utf-8", errors="replace")
@@ -126,6 +188,8 @@ def _fix_list(flow: http.HTTPFlow) -> None:
 async def request(flow: http.HTTPFlow) -> None:
     if any(cdn in flow.request.pretty_host for cdn in CDN_HOSTS):
         print(f"[HFH-CDN] {flow.request.method} {flow.request.pretty_url}")
+    if _serve_nopay(flow):
+        return
     dest = _cdn_file(flow)
     if dest is None:
         return
@@ -160,6 +224,7 @@ def response(flow: http.HTTPFlow) -> None:
         except OSError:
             pass
         _fix_list(flow)
+        _nopay_list(flow)
 
     content_type = flow.response.headers.get("content-type", "")
     if ("garena" in host or "hiq" in host) and ("json" in content_type or "protobuf" in content_type):

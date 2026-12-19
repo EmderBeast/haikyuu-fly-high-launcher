@@ -132,6 +132,11 @@ def package(exe_dir: Path, data: Path, name: str = PACKAGE, admin_pw: str | None
     if not cfg.exists():
         sys.exit(f"{cfg} fehlt (tools_config_dump.py)")
     shutil.copytree(cfg, out / "gamedata" / "cfg")
+    nopay = data / "patch" / "nopay"  # hotfix.ab with the real-money lock (patch/patch_nopay.py, mitm_redirect.py)
+    if any(nopay.glob("*.ab")):
+        shutil.copytree(nopay, out / "patch" / "nopay", ignore=shutil.ignore_patterns("*.part", "*.bad"))
+    else:
+        print(f"Warnung: {nopay} ist leer - im Paket ist die Echtgeld-Sperre aus (patch/patch_nopay.py)")
     skill = data / "decoded" / "analysis" / "typed" / "skill.json"  # skills.py; without it skills are off
     if skill.exists():
         dest = out / "decoded" / "analysis" / "typed" / "skill.json"

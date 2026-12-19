@@ -304,7 +304,7 @@ class LiveMatch:
                 pc.attrs.add(type=t, val=v, base_val=b.stats.get(pid, {}).get(t, v) if t < 15 else v)
         for team in (HOST, GUEST):
             pc = f.property_data.changed_property.add(player_id=self.INT_MIN, team_id=team, buff_id=self.INT_MIN)
-            vals = {7: b.morale[team], 133: 120.0, 134: 0.0, 131: 10000.0, 137: 0.0, 139: 0.0, 132: 0.0}
+            vals = {7: b.morale[team], 133: 120.0, 134: 0.0, 131: 10000.0, 137: getattr(b, "morale_gained", [0.0, 0.0])[team], 139: 0.0, 132: 0.0}
             for t in self.TEAM_PROPS:
                 pc.attrs.add(type=t, val=vals[t], base_val=vals[t])
 

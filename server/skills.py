@@ -78,6 +78,12 @@ TARGETS_20_15_12_30 = True  # see Battle._targets
 PRETICK_ANSWER = True  # see Battle.add_buff
 ARGS16 = True  # see Battle._buff_value
 PRE_CRIT = True  # GetPreCrit triggers (see Battle.event_of)
+# Team Morale gained in the match (team property 137 AddMorale, decoded/analysis/config_consts.txt): counted by
+# Battle.gain_morale, read by TeamGetMoraleBuff / AddBuffBySelfTeamProperty / GetOwnTeamProperty 137. 7 cards use it
+# (5201-5206 Blazing Beach, 5505 Bokuto / 5506 Konoha School Festival). False: as up to 18.12.2026, their "for every 10
+# Team Morale your side gains" parts never ran (Discord 18.12.: Bokuto ScF "Power Attack stat Up ... by 0 points").
+MORALE_GAIN_EVENT = True
+ADD_MORALE = 137
 SELF_RATIO = True  # ArgsType 3 on its own property: of the buffed value (see Battle._buff_value)
 ARGS9_POWER_SNAP = True  # ArgsType 9 power buffs: stacks counted when given (see _buff_value)
 BUFFCOUNT_TP2 = True  # see Battle.event_of
@@ -404,6 +410,8 @@ class Battle:
         self._wide = False  # the buff being given goes to a group (see Buff.wide)
         self.energy = {pid: ENERGY_MAX for pid in self.cards}
         self.morale = [0.0, 0.0]
+        self.morale_gained = [0.0, 0.0]  # all Team Morale each team gained in the match (see gain_morale)
+        self._gaining = False  # TeamGetMoraleBuff skills are running
         self.on_court: set[int] = set()
         self.was_on_court: set[int] = set()
         self.ever_on_court: set[int] = set()  # stood on the court in this set
@@ -569,6 +577,24 @@ class Battle:
             if ratio <= 0.05 and not self.stacks(me, FATIGUE_50):
                 self.add_buff(me, FATIGUE_50, 1, pid)
 
+    def gain_morale(self, team: int, amount: float):
+        """Team Morale of the team changes by amount (0..MORALE_MAX). A gain also counts into morale_gained (team
+        property 137 AddMorale: all Morale gained in the match, beyond the bar's cap and during an awakening too, as
+        the CC-Sim's moraleGained) and runs the team's TeamGetMoraleBuff skills (5505 Bokuto School Festival: "for
+        every 10 points of Morale your side gains, Power Attack +50 points").
+        Read from the skill tables and texts; no capture shows the stacks yet."""
+        self.morale[team] = min(MORALE_MAX, max(0.0, self.morale[team] + amount))
+        if amount <= 0 or not MORALE_GAIN_EVENT:
+            return
+        self.morale_gained[team] += amount
+        if self._gaining:  # a gain while those skills run is counted, they see it at the next gain
+            return
+        self._gaining = True
+        try:
+            self.fire(Ctx("moralegain"), owners=[p for p in self.cards if self.team_of(p) == team])
+        finally:
+            self._gaining = False
+
     def _recover(self):
         """Rally end: the fatigue buffs that no longer fit are taken off (system skills 20016-20018).
         Stamina itself only comes back through skills (stamina buffs, see add_buff): in the captures
@@ -656,7 +682,7 @@ class Battle:
                 self.changes.append(BuffChange(entity, kept.id, kept.stacks, kept.left))
         if btype == 21:  # morale
             team = entity[1] if entity[0] == "t" else self.team_of(entity[1])
-            self.morale[team] = min(MORALE_MAX, max(0.0, self.morale[team] + self._args(row)[0] / 10000 * stacks))
+            self.gain_morale(team, self._args(row)[0] / 10000 * stacks)
         elif btype == 5:  # cooldown change
             self._cd_change(entity, row)
 
@@ -1121,6 +1147,11 @@ class Battle:
             return ctx.event == "start"
         if key == "RoundEnd":
             return ctx.event == "end"
+        if key == "TeamGetMoraleBuff" and MORALE_GAIN_EVENT:  # Args 1: our team gained Morale (gain_morale)
+            return ctx.event == "moralegain"
+        if key == "GetOwnTeamProperty" and arg == ADD_MORALE and MORALE_GAIN_EVENT:
+            # Morale gained in the match, x10000 like the other properties (5206 "GE 200000" with "for every 20")
+            return self.morale_gained[team] * 10000
         if key == "Score":
             # Args 1: the other side scored (skill texts of all 16 such triggers: "when your side loses a point",
             # "when your side concedes"; club boss capture: 5102's 51025431 / 51025451 never came, the boss
@@ -1647,11 +1678,33 @@ class Battle:
                         if not mine:
                             break
                         self.remove_buff(ent, random.choice(mine).id, 1)
+            elif k == "RemoveDeBuffRandom" and TYPE_REMOVAL:
+                # V1 stacks, V2 target: that many stacks come off debuffs (buff table BuffType2 1) picked at random,
+                # per target (5505 R4 "all players on the court randomly have 1 stack of a Debuff removed", 5502 S3,
+                # coach rows 41131xx). Unknown to the server up to 18.12.2026 (skill_coverage.py).
+                for ent in self._targets(v2, owner, ctx, v3):
+                    for _ in range(max(v1, 1)):
+                        mine = [b for b in list(self.buffs.get(ent, {}).values())
+                                if _num(b.row.get("BuffType2")) == 1 and self.stacks(ent, b.id)]
+                        if not mine:
+                            break
+                        self.remove_buff(ent, random.choice(mine).id, 1)
             elif k in ("AddBuffByIGetBuff", "AddBuffByILoseDeBuff"):
                 # V2 once per stack of V1 that came / went in this event (5703: -12 Stamina per stack
                 # of his debuff he gets, +10 per stack he loses)
                 if ctx.buff == v1 and ctx.count > 0:
                     self.add_buff(("p", owner), v2, ctx.count, owner, level)
+            elif k == "AddBuffBySelfTeamProperty" and MORALE_GAIN_EVENT:
+                # V1 team property (137 AddMorale; no other is used), V2 per how much, V3 buff, V4 target: one stack
+                # of V3 per V2 Morale the team gained in the match, the rest is kept (like AddBuffByTeamEnergyCost)
+                if v1 == ADD_MORALE:
+                    step = max(v2, 1)
+                    have = self.morale_gained[self.team_of(owner)]
+                    n = int((have - self._paid.get((owner, v3), 0.0)) // step)
+                    if n > 0:
+                        self._paid[(owner, v3)] = self._paid.get((owner, v3), 0.0) + n * step
+                        for ent in self._targets(v4, owner, ctx):
+                            self.add_buff(ent, v3, n, owner, level)
             elif k == "AddBuffByTeamEnergyCost" and STAMINA_COUNTERS:
                 # one stack of V2 per V1 Stamina the team has spent since this skill ran last, the rest
                 # is kept (5704 "for every 10 Stamina lost, 1 stack")
@@ -1783,6 +1836,8 @@ class Battle:
             return "tbuff"
         if "BuffNumberChange" in keys:
             return "pbuff"
+        if "TeamGetMoraleBuff" in keys and MORALE_GAIN_EVENT:
+            return "moralegain"
         if "GetBuffTag" in keys:
             return "gettag"
         if "LoseBuffTag" in keys:
@@ -2081,7 +2136,7 @@ class Battle:
         ctx.event, ctx.result, ctx.crit = "after", result, crit
         team = self.team_of(ctx.actor)
         self.history.append((team, ctx.link, ctx.formula, result, ctx.actor, crit))
-        self.morale[team] = min(MORALE_MAX, self.morale[team] + 6)
+        self.gain_morale(team, 6)
         self.fire(ctx)
         # a block jump that does not reach the ball (result 1) is not one of the team's touches:
         # captures of morale buff 300 ("8 touches") never count it (306 of 306), every other touch counts
@@ -2115,8 +2170,8 @@ class Battle:
     def rally_end(self, winner: int):
         self.last_winner = winner
         self.points[winner] += 1
-        self.morale[winner] = min(MORALE_MAX, self.morale[winner] + 10)
-        self.morale[1 - winner] = min(MORALE_MAX, self.morale[1 - winner] + 30)
+        self.gain_morale(winner, 10)
+        self.gain_morale(1 - winner, 30)
         # buffs given by the rally-end skills are for the next rally: they do not lose a rally right
         # away (57023123 "at the end of each turn ... increases your players' ATK and DEF Technique")
         self._fresh = set() if FRESH_AT_END else None
@@ -2306,13 +2361,15 @@ class Battle:
                 set(self.ever_on_court), set(self.behind_libero), self.last_winner, dict(self.slot),
                 list(self.points),
                 ({t: set(v) for t, v in self.front.items()}, {t: set(v) for t, v in self.was_front.items()},
-                 dict(self.spent), dict(self.healed), dict(self._paid), getattr(self, "_crossed", False)))
+                 dict(self.spent), dict(self.healed), dict(self._paid), getattr(self, "_crossed", False),
+                 list(self.morale_gained)))
 
     def restore(self, snap):
         buffs, cd, energy, morale, on, was, active, ever, behind, self.last_winner, slot, points, more = snap
         self.front, self.was_front = ({t: set(v) for t, v in x.items()} for x in more[:2])
         self.spent, self.healed, self._paid = dict(more[2]), dict(more[3]), dict(more[4])
         self._crossed = more[5] if len(more) > 5 else False
+        self.morale_gained = list(more[6]) if len(more) > 6 else [0.0, 0.0]
         self.slot, self.points = dict(slot), list(points)
         self.ever_on_court, self.behind_libero = set(ever), set(behind)
         self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}
