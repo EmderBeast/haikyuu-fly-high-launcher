@@ -1571,10 +1571,34 @@ async def handle_lottery_gift(client: GameClient, pb_data: bytes):
 PVP_TYPE_PRACTICE = 3  # FIGHT_SOURCE
 FIGHT_PEAK = 15
 PRACTICE_STAMINA_COST = 15
+# Garena takes a Practice Match's stamina only for a win, at the result; a loss and the start cost nothing.
+# Source: garena_relay captures of 18/19.12.2026, 13 matches of stage 210116 (6 wins -15 each, 7 losses 0). Order
+# after the 0x0304 request: 0x0405 with stamina alone (new total), 0x0405 with the gold, 0x0E02, then 0x0304.
+# False = the old way: taken at the start of every match.
+SOURCE_STAMINA_ON_WIN = True
+
+
+async def spend_match_stamina(client: GameClient, amount: int):
+    """Take a match's stamina: 0x0405 with the new total, then the missions that count spent stamina."""
+    acc = client.account
+    entry = acc.spend_stamina(amount)
+    acc.save()
+    await client.send_packet(MSG_CURRENCY_CHANGE, wire.build([(1, 2, entry)]))
+    pvp_type, stage = client.last_pvp
+    log.info(f"  MATCH type={pvp_type} stage={stage}: -{amount} stamina, now {acc.get_currency(STAMINA)}")
+    await mission_event(client, missions.CONSUME_CURRENCY, amount, (STAMINA,))
+
+
+async def spend_win_stamina(client: GameClient, won: bool):
+    """Result of a Practice Match: the stamina kept back at its start, taken once and only for a win."""
+    amount, client.win_stamina = getattr(client, "win_stamina", 0), 0
+    if won and amount:
+        await spend_match_stamina(client, amount)
 
 
 async def handle_pvp_create(client: GameClient, pb_data: bytes):
-    """0x0302 PVPCreateC2S{1=args PVPRoomArgs{1=pvp_type, 2=pvp_args (packed)}}: stage matches cost stamina."""
+    """0x0302 PVPCreateC2S{1=args PVPRoomArgs{1=pvp_type, 2=pvp_args (packed)}}: stage matches cost stamina,
+    Practice Matches only when won (SOURCE_STAMINA_ON_WIN, see spend_win_stamina)."""
     args = wire.parse(wire.get(wire.parse(pb_data), 1, b""))
     pvp_type = wire.get(args, 1, 0)
     pvp_args = _packed(wire.get(args, 2, b""))
@@ -1587,13 +1611,12 @@ async def handle_pvp_create(client: GameClient, pb_data: bytes):
     if cost and double:  # practice at double cost: twice the stamina (and the stage rewards twice, see the result)
         cost = (cost[0], cost[1] * 2)
     client.last_pvp = (pvp_type, stage)
+    client.win_stamina = 0  # an unfinished match before this one costs nothing
     if cost and cost[0] == STAMINA:
-        acc = client.account
-        entry = acc.spend_stamina(cost[1])
-        acc.save()
-        await client.send_packet(MSG_CURRENCY_CHANGE, wire.build([(1, 2, entry)]))
-        log.info(f"  MATCH type={pvp_type} stage={stage}: -{cost[1]} stamina, now {acc.get_currency(STAMINA)}")
-        await mission_event(client, missions.CONSUME_CURRENCY, cost[1], (STAMINA,))
+        if SOURCE_STAMINA_ON_WIN and pvp_type == PVP_TYPE_PRACTICE:
+            client.win_stamina = cost[1]
+        else:
+            await spend_match_stamina(client, cost[1])
     client.room = None
     args_pb = wire.get(wire.parse(pb_data), 1, b"")
     room = (pvp.build_room(args_pb, client.account, client.gid, player_name(client))
@@ -1676,6 +1699,7 @@ async def handle_preset_result(client: GameClient, match):
     if room.room_args.pvp_type == matches.P.FIGHT_SPECIFIC_TRIAL:  # Specialty Trial: progress / Hell score
         updates += trial.on_result(int(client.gid), acc, stage, won, match)
     result = matches.build_result(room, won, stars, rewards, matches.played_of(match))
+    await spend_win_stamina(client, won)
     await before_result(client, result, room)
     await client.send_packet(0x0304, result)
     await grant_rewards(client, rewards, popup=False,
@@ -1896,10 +1920,11 @@ async def handle_pvp_result(client: GameClient, pb_data: bytes):
         if room.info.room_args.pvp_type == matches.P.FIGHT_ASSOC_BOSS:  # club boss: score for the club
             log.info(f"  CLUB BOSS score {clubs.boss_result(int(client.gid), room)}")
         return
-    await handle_generic(client, pb_data, 0x0304)
     reply = REPLIES["0x0304"]
-    result = wire.parse(wire.body_to_pb(bytes.fromhex(reply["body_hex"]), reply["flags"]))
-    battle = wire.parse(wire.get(result, 2, b""))
+    result_pb = wire.body_to_pb(bytes.fromhex(reply["body_hex"]), reply["flags"])
+    await spend_win_stamina(client, matches.P.PVPResultS2C.FromString(result_pb).battle_result.result.winner == 1)
+    await handle_generic(client, pb_data, 0x0304)
+    battle = wire.parse(wire.get(wire.parse(result_pb), 2, b""))
     rewards = [(wire.get(wire.parse(raw), 2), wire.get(wire.parse(raw), 3, 0)) for num, _, raw in battle if num == 4]
     # the result screen shows the rewards itself; 113 (Match EXP) goes onto the line-up cards
     await grant_rewards(client, rewards, popup=False)

@@ -53,13 +53,13 @@ def args(pvp_type, *pvp_args):
 
 
 async def create(client, pvp_type, *pvp_args):
-    """Sends PVPCreateC2S, returns (room info, stamina spent)."""
+    """Sends PVPCreateC2S, returns (room info, its stamina: spent now, or kept back for a Practice Match's win)."""
     before = client.account.get_currency(STAMINA)
     req = P.PVPCreateC2S(args=args(pvp_type, *pvp_args))
     await server.handle_pvp_create(client, req.SerializeToString())
     rep = P.PVPCreateS2C()
     rep.ParseFromString(client.last(0x0302))
-    return rep.info, before - client.account.get_currency(STAMINA)
+    return rep.info, before - client.account.get_currency(STAMINA) + client.win_stamina
 
 
 async def main():

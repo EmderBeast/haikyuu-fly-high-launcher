@@ -4,7 +4,7 @@ rallies the client was sent, as Garena does, not copied from the captured match.
 1. Offline match (temporary accounts, no port): a Specialty Trial match played to the end with hand serves;
    the result's scores, rally count, touches, point-winning touches, hand serves and line-up must agree with
    the frames the client got.
-2. If the Garena captures are on this PC (HFH_CAPTURES, default D:\\2nd Brain\\Haikyu-Fly-High-Analyse\\capture),
+2. If the Garena captures are on this PC (HFH_CAPTURES, default C:\\hfh\\Haikyu-Fly-High-Analyse\\capture),
    matches.live_statistics is run on every complete captured match and compared with Garena's own result.
 
   python test_result_statistics.py
@@ -26,7 +26,7 @@ import matches  # noqa: E402
 import wire  # noqa: E402
 
 P = matches.P
-CAPTURES = Path(os.environ.get("HFH_CAPTURES", r"D:\2nd Brain\Haikyu-Fly-High-Analyse\capture"))
+CAPTURES = Path(os.environ.get("HFH_CAPTURES", r"C:\hfh\Haikyu-Fly-High-Analyse\capture"))
 checks = []
 
 

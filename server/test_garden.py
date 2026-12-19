@@ -23,7 +23,7 @@ _owners = starter.owner_gids
 starter.owner_gids = lambda: _owners() | {990801}
 
 P = H.P
-CAPTURE = Path(r"D:\2nd Brain\Haikyu-Fly-High-Analyse\capture\decrypted_3\0127_35_2.bin")
+CAPTURE = Path(r"C:\hfh\Haikyu-Fly-High-Analyse\capture\decrypted_3\0127_35_2.bin")
 checks = []
 
 

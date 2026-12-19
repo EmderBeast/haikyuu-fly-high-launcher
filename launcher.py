@@ -134,7 +134,7 @@ def child_cmd(*args):
 def find_base(argv) -> Path:
     if "--base" in argv:
         given = Path(argv[argv.index("--base") + 1]).resolve()
-        # a shortcut can keep an old --base after the folder moved (e.g. D:\2nd Brain\HFH -> D:\HFH): then
+        # a shortcut can keep an old --base after the folder moved (e.g. C:\hfh\HFH -> C:\hfh): then
         # server and proxy script are missing, so fall back to searching instead of using the dead folder
         if (given / "server" / "server.py").exists():
             return given

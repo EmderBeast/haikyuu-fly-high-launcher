@@ -3,7 +3,7 @@ Turns the decrypted captures of Haikyu-Fly-High-Analyse (capture/decrypted_*/NNN
 one message body per file) into the match_msgs.json format calibrate.py / buffdiff.py read:
 decoded/<name>_match_msgs.json = [{dir, offset, msg_id, hex}].
 
-  python import_captures.py "D:\\2nd Brain\\Haikyu-Fly-High-Analyse\\capture"
+  python import_captures.py "C:\\hfh\\Haikyu-Fly-High-Analyse\\capture"
 
 Only the match messages are kept (0x0302 room, 0x0303 rallies and the replies that carry frames). The
 files hold account data of a real match, so they stay out of the repository (decoded/*match_msgs.json
