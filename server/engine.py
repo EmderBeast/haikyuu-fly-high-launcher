@@ -173,8 +173,13 @@ def power(stats: dict, pid: int, formula: int, rng=random, multiplier: float = 1
     With a skills.Battle the attributes include buffs and Type 6 buffs add to the multiplier."""
     get = (lambda p: battle.attr(pid, p)) if battle else (lambda p: stats.get(pid, {}).get(p, 0.0))
     prop = ATTR[formula]
+    # a setter dump is played with the Set stat ("with 250% of his Set stat as power"; captures: Garena's
+    # power_des shows exactly that stat)
+    dump = bool(battle and ctx is not None and formula == SPIKE and battle.set_dump(ctx.skill_id))
+    if dump:
+        prop = ATTR[SET]
     attr = get(prop)
-    if formula == SPIKE:  # quick attackers hit with Quick Attack, power hitters with Power Attack
+    if formula == SPIKE and not dump:  # quick attackers hit with Quick Attack, power hitters with Power Attack
         fast = get(ATTR_FAST)
         if fast > attr:
             attr, prop = fast, ATTR_FAST

@@ -103,6 +103,13 @@ DEFENSE_CROSSING = False  # see Battle._cooling (tried: 1033 instead of 1045 equ
 # that chance once its conditions hold. Only 3 skills have it (Global and JP alike): 11062111 (1106 S2 "60% chance to
 # remove debuffs", 3000/4500/6000), 5100006 (7000) and 12162121 (1000). Up to 09.12.2026 the column was not read.
 PROBABILITY = True
+# Korai (5701) in the first line-up place (index 0 of the formation, the first server): his S3 property buffs
+# ("Awareness over 105 %: Strength +50 %" 57013164, "Reflex over 100 %: Spirit +70 %" 57013165, one rally) are not
+# given again for the next rally when they run out, so he has them only every other rally. In every other place
+# they are renewed each rally end. Captures (22.12.2026): at index 0 we had them and Garena did not in 67 and 75
+# of about 210 rallies, elsewhere in 12 of 363 and 0 of 363. The CC simulator has the same rule (korS3Pos1).
+KORAI_S3_POS1 = True
+KORAI_S3 = {57013162: 57013164, 57013163: 57013165}  # skill -> the buff it gives
 
 
 def _stag(skill: dict) -> int:
@@ -160,6 +167,13 @@ FORMULA_UNIT = {1: T_SERVE, 2: T_DIG_SERVE, 3: T_SAVE, 4: T_SET_TOUCH, 5: T_SPIK
                 8: T_DIG_NO_ATTACK}
 CATCH = {2, 3, 7, 8}
 FORMULA_PROP = {1: 5, 2: 4, 3: 6, 4: 2, 5: 1, 6: 3, 7: 4, 8: 4}  # stat each formula uses
+# trigger commands read since 22.12.2026 (before, a skill with one of them never ran; see skill_coverage.py)
+NEW_TOUCH_KEYS = {"SelfCatchResult", "LastTouchBallManHaveBuffType1", "LastTouchBallManHaveDebuff",
+                  "LastTouchBallManPlayerTag", "TouchBallManPlayerTag", "OtherLastTouchBallManBuffNumber",
+                  "OtherLastTouchBallManProperty", "OtherLastTouchBallFormulaResult", "LastTouchBallManAttackBehaviour",
+                  "BallPossession", "UseEffectTypeSkill", "AnohterSkillTagType", "LastSkillBehaviour"}
+# their Value names the player tag (0 power, 1 quick, 2 block, 3 receive, 4 serve, 5 set; playerlist.PlayerTag)
+PLAYER_TAG_KEYS = {"GetPlayerTag", "TouchBallManPlayerTag", "LastTouchBallManPlayerTag"}
 TOUCH_KEYS = {"GetSelfFormulaType", "SelfFormulaIsCatch", "SelfTouchBallMan", "MyTouchBallSkillTagType",
               "TouchBallSkillTagType", "OwnPlayerUniqueSkillTagType", "TouchBallPlayerProfile",
               "SelfFormulaTypeIsAttack", "OwnTounchBallNumber", "TouchBallEvaluate",
@@ -168,6 +182,9 @@ TOUCH_KEYS = {"GetSelfFormulaType", "SelfFormulaIsCatch", "SelfTouchBallMan", "M
               "OwnPlayerTouchBallSkillTagType", "TouchBallTeam", "Link", "IsFormulaCrit", "IsCurrentFormulaCrit",
               "TouchBallSkillUnique", "LastFormula", "IAttackType", "OwnFRWithStep", "OtherFRWithStep",
               "OwnFormulaResult", "SelfIsLastTouchBallMan", "OwnLastTouchBallManIsSelf", "ParticipateMultipleBlock"}
+TOUCH_KEYS |= NEW_TOUCH_KEYS
+RESULT_KEYS |= {"SelfCatchResult", "LastTouchBallManAttackBehaviour"}
+VALUE_IS_TAG = TAG_KEYS | PLAYER_TAG_KEYS
 MORALE_MAX = 120
 
 
@@ -217,6 +234,12 @@ SCHOOL_BOND = ({r["ID"]: _num(r.get("TrammeIsSchool")) for r in _load("schoolinf
 BOND_SKILL_IDS: dict[int, set] = {}
 for _r in (_load("trammelskill") if (CFG / "trammelskill.json").exists() else []):
     BOND_SKILL_IDS.setdefault(_r["TrammelID"], set()).add(_r["SkillListID"])
+TRAMMELPROPERTY = {r["ID"]: r for r in _load("trammelproperty")} \
+    if (CFG / "trammelproperty.json").exists() else {}
+BOND_LINES: dict[int, list] = {}  # bond -> its characters in row order
+for _r in sorted(TRAMMELPROPERTY.values(), key=lambda r: r["ID"]):
+    if _r["CharacterPropertyID"] not in BOND_LINES.setdefault(_r["TrammelID"], []):
+        BOND_LINES[_r["TrammelID"]].append(_r["CharacterPropertyID"])
 AVAILABLE = bool(SKILLS and BUFFS)
 # behaviour skill -> the skills that put it in with OverrideSkill
 OVERRIDDEN_BY: dict[int, list[int]] = {}
@@ -241,6 +264,37 @@ def bond_row(fid: int) -> dict | None:
     """trammel row of a line-up bond id (formation.fetter_id_levels): skill list id // 100, school ids
     (under 100) through their school's bond."""
     return TRAMMEL.get(SCHOOL_BOND.get(fid, 0) if fid < 100 else fid // 100)
+
+
+def bond_owner(fid: int, tram: dict) -> int:
+    """Character a bond's skill line belongs to ("self" of its effects, "I serve" of its triggers): the
+    first line that has skills is SkillCharacterID's, the later ones the other characters' in
+    trammelproperty order (captures: 111661125 only on 2513, 111441115 only on 5003, SkillCharacterID
+    is 2510 / 5001; bond 1197 has skills in its second line only and they are SkillCharacterID's)."""
+    who = _num(tram.get("SkillCharacterID"))
+    row = TRAMMELPROPERTY.get(fid)
+    if not who or not row or row["TrammelID"] in BOND_SKILL_IDS:
+        return who
+    chars = BOND_LINES[row["TrammelID"]]
+    base = row["TrammelID"] * 100 + row["TrammelLevel"]
+    lines = [k for k in range(len(chars)) if _list((SKILLLIST.get(base + 10 * k) or {}).get("Skillid"))]
+    line = chars.index(row["CharacterPropertyID"])
+    rank = lines.index(line) if line in lines else 0
+    others = [c for c in chars if c != who]
+    return others[rank - 1] if 0 < rank <= len(others) else who
+
+
+def bond_skill_row(fid: int) -> dict | None:
+    """skill list row of a line-up bond id. The id is a trammelproperty row (bond, level, character);
+    the bond's skills are in skill list rows bond*100 + 10*line + level, one line per character
+    (01-05 first, 11-15 second, 21-25 third). The two tables do not share ids for the later lines:
+    116610 (bond 1166 level 5, second character) has its skill in 116615 (captures: buffs 111661130
+    with line-ups that list 116605 and 116610). Bonds with a joint skill keep their listed id."""
+    row = TRAMMELPROPERTY.get(fid)
+    if not row or row["TrammelID"] in BOND_SKILL_IDS:
+        return SKILLLIST.get(fid)
+    line = BOND_LINES[row["TrammelID"]].index(row["CharacterPropertyID"])
+    return SKILLLIST.get(row["TrammelID"] * 100 + 10 * line + row["TrammelLevel"])
 
 
 def active_bonds(fetter_ids, conf_ids) -> list[int]:
@@ -436,6 +490,12 @@ class Battle:
         self.healed: dict[int, float] = {}  # player -> stamina he has got back so far
         self._paid: dict[tuple, float] = {}  # (owner, buff) -> part of spent / healed already turned into stacks
         self._entered: int | None = None  # ultimate that just went on cooldown (SkillEnterCD)
+        self._korai_off: set = set()  # (player, skill) not checked this rally (see KORAI_S3_POS1)
+        self.last_skill: dict[int, int] = {}  # player -> skill id of his last touch
+        self.last_tag: dict[int, int] = {}  # player -> tag of the last skill (with a tag) he touched with
+        self.ptags = {pid: set(_flat(PLAYERS.get(c.conf_id, {}).get("PlayerTag"))) for pid, c in self.cards.items()}
+        self.schools = {pid: _num(PLAYERS.get(c.conf_id, {}).get("SchoolID")) for pid, c in self.cards.items()}
+        self._healing = False  # OneFPSEnergyHeal skills are running
         self.points = [0, 0]  # rallies won by each team in this match
         self.history: list[tuple] = []  # (team, link, formula, result, player, crit) this rally
         self.casts: list[Cast] = []  # collected since the last flush
@@ -465,13 +525,13 @@ class Battle:
 
     def _bond_on(self, team: int, fid: int):
         lead = self._lead.get(team)
-        sl = SKILLLIST.get(fid)  # the id is a skilllist id (school bonds have no skills)
+        sl = bond_skill_row(fid)  # school bonds have no skills
         if not sl or lead is None:
             return
         # a bond's skills belong to its SkillCharacterID (trammel.json): triggers such as
         # "I serve" are about that player, not about the first one of the line-up
         tram = bond_row(fid) or {}
-        who = _num(tram.get("SkillCharacterID"))
+        who = bond_owner(fid, tram)
         owner = next((p for p in self.cards if self.team_of(p) == team
                       and self.cards[p].conf_id % 10000 == who), None if who else lead)
         if owner is None:
@@ -563,6 +623,14 @@ class Battle:
             self.spent[self.team_of(pid)] = self.spent.get(self.team_of(pid), 0.0) + old - new
         else:
             self.healed[pid] = self.healed.get(pid, 0.0) + new - old
+            if not self._healing:
+                self._healing = True
+                try:
+                    ctx = Ctx("heal", pid)
+                    ctx.count = new - old
+                    self.fire(ctx, owners=[pid])
+                finally:
+                    self._healing = False
         self.changes.append(BuffChange(("e", pid), 0, new, 0))
         ratio = new / ENERGY_MAX
         me = ("p", pid)
@@ -673,6 +741,14 @@ class Battle:
             self._team_buff_changed(entity[1], buff_id)
         self._tag_event(entity, row, True)
         self._count_event("getbuff", entity, buff_id, max(b.stacks - had, 0))
+        if _num(row.get("BuffType2")) == 1 and entity[0] == "p" and entity[1] in self.cards and b.stacks > had:
+            key = ("getdebuff", entity[1])
+            if key not in self._counting:
+                self._counting.add(key)
+                try:
+                    self.fire(Ctx("getdebuff", entity[1]), owners=[entity[1]])
+                finally:
+                    self._counting.discard(key)
         btype = _num(row.get("Type"))
         if btype == 13:  # duration keeper (captures: 111851121 keeps the marker 55011131 for 99 rallies)
             tg = _flat(row.get("ModifyTarget"))
@@ -1102,6 +1178,16 @@ class Battle:
                     flat += v / 10000
         return max(0.0, base * (1 + pct) + flat)
 
+    def set_dump(self, skill_id: int) -> bool:
+        """A setter dump that is played with the Set stat: SkillBehaviour 103000 plus a Type 6 buff of its
+        own on the Set stat (11094111 "with 250% of his Set stat as power"; captures: Garena's power_des
+        shows the Set stat). The plain dumps (10300, 10301) keep the attack stat."""
+        effects = SKILLS.get(skill_id, {}).get("SkillEffect") or []
+        if not any(e.get("Key") == "SkillBehaviour" and _num(e.get("V1")) == 103000 for e in effects):
+            return False
+        rows = (BUFFS.get(_num(e.get("V1"))) for e in effects if str(e.get("Key")).startswith("AddBuff"))
+        return any(r and _num(r.get("Type")) == 6 and _flat(r.get("ModifyTarget")) == [2] for r in rows)
+
     def power_mult(self, pid: int, prop: int) -> float:
         """Action power multiplier ((倍率) in power_des) from Type 6 buffs on that stat."""
         m = 1.0
@@ -1143,6 +1229,99 @@ class Battle:
     def _value(self, key: str, arg: int, owner: int, ctx: Ctx):
         team = self.team_of(owner)
         me = ctx.actor == owner
+        if key == "SelfCatchResult":  # result of the receive / save the owner is making right now
+            return ctx.result if me and ctx.event == "after" and ctx.formula in CATCH else -1
+        if key == "GetPropertyFactor":
+            # how far the power of the owner's touch is above the stat it uses (arg), x10000: skill text 2510
+            # "when the receive's power exceeds 170 % of Receive stat" = GE 7000, 5601 "200 %" = GE 10000
+            if ctx.event != "crit" or not me:
+                return -1
+            return (self.power_mult(owner, arg if arg > 0 else 0) - 1) * 10000
+        if key == "BaseBonusSize":
+            # 5301 "if ATK Technique is not lower than DEF Technique at match start": the [Attack] state, else
+            # [Defense]. Captures: 0 / 0 gave the Attack buffs 53013111, 0 / 15 % the Defense buffs 53013211
+            return self.attr(owner, 11, raw=True) >= self.attr(owner, 14, raw=True)
+        if key == "UseEffectTypeSkill":
+            # 1 (the lent marker sits on the spiker): my touch; 2 ("when your players trigger a result-modifying
+            # skill"): any touch of my team
+            mine = me if arg == 1 else ctx.actor is not None and self.team_of(ctx.actor) == team
+            return mine and ctx.event in ("touch", "after", "crit") and arg in self._effect_types(ctx.skill_id)
+        if key == "SelfDuty":
+            return self.jobs.get(owner, 0)
+        if key == "IsStarter":  # in the first seven places of the line-up the match began with
+            return owner % TEAM_IDS < 7
+        if key == "GameInnings":  # the set of the match; the server plays one
+            return 1
+        if key == "GetPlayerTag":  # arg = the tag (from Value)
+            return arg in self.ptags.get(owner, ())
+        if key == "TouchBallManPlayerTag":
+            # "the setter is a Quick Attack-type player" (1110): the toucher before this one of our team
+            past = self.history
+            if ctx.event == "after" and past and past[-1][4] == ctx.actor:
+                past = past[:-1]  # the touch being played is already in the history
+            h = next((h for h in reversed(past) if h[0] == team), None)
+            return bool(h) and arg in self.ptags.get(h[4], ())
+        if key == "LastTouchBallManPlayerTag":  # the opponent who touched last
+            h = self._last(1 - team)
+            return bool(h) and arg in self.ptags.get(h[4], ())
+        if key == "OurBackPlayerTagNumber":
+            front = self.front.get(team, set())
+            return sum(1 for p in self.court(team) if p not in front and arg in self.ptags.get(p, ()))
+        if key == "OtherFrontPlayerTagNumber":
+            return sum(1 for p in self.front.get(1 - team, ()) if arg in self.ptags.get(p, ()))
+        if key == "LastTouchBallManHaveBuffType1":  # arg 1 = the opponent's toucher, Value 1 = a debuff
+            h = self._last(1 - team)
+            return int(bool(h) and any(_num(b.row.get("BuffType2")) == 1 for b in self._active(h[4])))
+        if key == "LastTouchBallManHaveDebuff":
+            h = self._last(1 - team)
+            return bool(h) and any(_num(b.row.get("BuffType2")) == 1 for b in self._active(h[4]))
+        if key == "OtherLastTouchBallManBuffNumber":
+            h = self._last(1 - team)
+            return self.stacks(("p", h[4]), arg) if h else 0
+        if key == "OtherLastTouchBallManProperty":  # 8: his stamina in per cent (5103 "below 30 %")
+            h = self._last(1 - team)
+            if not h:
+                return ENERGY_MAX
+            if arg == STAMINA:
+                return self.energy.get(h[4], ENERGY_MAX) / ENERGY_MAX * 100
+            return self.attr(h[4], arg)
+        if key == "OtherLastTouchBallFormulaResult":
+            h = self._last(1 - team)
+            return h[3] if h else -1
+        if key == "LastTouchBallManAttackBehaviour":  # the opponent attacks with this touch (serve or spike)
+            return (ctx.event in ("after", "crit") and ctx.actor is not None and self.team_of(ctx.actor) != team
+                    and ctx.formula in (1, 5))
+        if key == "BallPossession":  # arg 1: the other side is playing the ball
+            return ctx.actor is not None and self.team_of(ctx.actor) == (1 - team if arg == 1 else team)
+        if key == "LastSkillBehaviour":  # SkillBehaviour of the skill the opponent touched with (100200 jump serve)
+            h = self._last(1 - team)
+            sk = SKILLS.get(self.last_skill.get(h[4], 0), {}) if h else {}
+            return next((_num(e.get("V1")) for e in sk.get("SkillEffect") or [] if e.get("Key") == "SkillBehaviour"), 0)
+        if key == "AnohterSkillTagType":  # (sic) this skill is of another kind than the owner's skill before
+            tag = _stag(SKILLS.get(ctx.skill_id, {}))
+            return (me and ctx.event in ("touch", "after", "crit") and tag >= 0 and ctx.skill_id >= 100000
+                    and self.last_tag.get(owner) != tag)
+        if key == "GetTagTypeSkillCD":  # what is left of the cooldown of the owner's skill of that tag
+            return max((c[1] for (p, sid), c in self.cd.items() if p == owner and _stag(SKILLS.get(sid, {})) == arg),
+                       default=0)
+        if key == "GetMySkillTagMaxCD":
+            mine = [sk for sk, _ in self.skills.get(owner, []) if _stag(sk) == arg and _num(sk.get("Type")) & DRIVING]
+            return max(self._cd_length(owner, sk) for sk in mine) if mine else -1
+        if key == "EnterSchoolPlayerNumber":
+            return sum(1 for p in self.court(team) if self.schools.get(p) == arg)
+        if key == "IsParticipateBlock":  # that card stands at the net: the front row joins every block
+            return any(self.cards[p].conf_id == arg for p in self.front.get(team, ()))
+        if key == "OtherTeamBuffNumber":
+            return self.stacks(("t", 1 - team), arg) + sum(self.stacks(("p", p), arg) for p in self.members(1 - team))
+        if key == "GetBuffDurationByTag":  # touches the team's morale awakening (buff tag 0) still has
+            return self.morale_active[team]
+        if key == "IGetBuffType":  # the owner got a debuff (skill texts 5503, bond 1192)
+            return ctx.event == "getdebuff" and ctx.actor == owner
+        if key == "OneFPSEnergyHeal":  # one recovery of this much stamina
+            return ctx.count * 10000 if ctx.event == "heal" and ctx.actor == owner else 0
+        if key == "SkillUniqueEnterCD":
+            return ctx.event == "entercd" and ctx.actor == owner and _num(SKILLS.get(self._entered or 0, {}).get(
+                "SkillUniqueType")) == 1
         if key == "RoundStart":
             return ctx.event == "start"
         if key == "RoundEnd":
@@ -1274,11 +1453,14 @@ class Battle:
             return self.stacks(("p", owner), arg)
         if key == "TeamBuffNumber":
             return self.stacks(("t", team), arg) + sum(self.stacks(("p", p), arg) for p in self.members(team))
+        # "step" arg of the two below = link + 1: 3 the receive, 4 the set, 5 the spike (table texts: 5504 "when
+        # the opponent's receive result is not BAD" = step 3, 5005 "spike is PERFECT" = step 5; system rows
+        # 203-222 pair step 3 / 4 / 5 with Link 2 / 3 / 4; captures: setter dumps follow a receive above 2)
         if key == "OwnFRWithStep":
-            h = self._last(team, link=arg)
+            h = self._last(team, link=arg - 1)
             return h[3] if h else -1
         if key == "OtherFRWithStep":
-            h = self._last(1 - team, link=arg)
+            h = self._last(1 - team, link=arg - 1)
             return h[3] if h else -1
         if key == "OwnFormulaResult":
             h = self._last(team, formula=arg)
@@ -1345,8 +1527,8 @@ class Battle:
             return self.jobs.get(owner, 0)
         if key == "OwnNotInMoraleActive":
             return not self.morale_active[team]
-        if key == "InMoraleActive":
-            return bool(self.morale_active[team])
+        if key == "InMoraleActive":  # arg 1: the opponents' (5505 "if the opponent is also in the Awakening")
+            return bool(self.morale_active[1 - team if arg == 1 else team])
         if key == "ExceptCatchS":
             return True
         if key == "RecentTouchBallMan":
@@ -1456,6 +1638,29 @@ class Battle:
             return bool(h and h[5])
         raise KeyError(key)
 
+    @staticmethod
+    def _effect_types(skill_id: int) -> set:
+        """What the touch's skill does to results (UseEffectTypeSkill): 2 = it gives a result-modifying buff
+        (Type 3), 1 = one of them on blocks, i.e. the spike ignores blocks. Its Before/AfterSkills count.
+        Captures: 225901121 / 59025431 came with spikes of 59014111, 112331111 and 56034111 (all block-ignoring)."""
+        out, todo, seen = set(), [skill_id], set()
+        while todo:
+            sid = todo.pop()
+            if sid in seen or sid not in SKILLS:
+                continue
+            seen.add(sid)
+            sk = SKILLS[sid]
+            todo += _flat(sk.get("BeforeSkill")) + _flat(sk.get("AfterSkill"))
+            for e in sk.get("SkillEffect") or []:
+                if e.get("Key") not in ("AddBuff", "AddBuffByLevel"):
+                    continue
+                row = BUFFS.get(_num(e.get("V1"))) or {}
+                if _num(row.get("Type")) == 3:
+                    out.add(2)
+                    if 6 in _flat(row.get("ModifyTarget")):
+                        out.add(1)
+        return out
+
     def _tagged(self, owner: int, tag: int, unique: bool) -> list[int]:
         """Ids of the owner's skills with that SkillTagType (unique: only his ultimate-type ones; the
         captures show card 5701 counted with a tag-2 ultimate that is not marked SkillUniqueType)."""
@@ -1494,10 +1699,19 @@ class Battle:
                 if _stag(sk) == tag and _num(sk.get("Type")) & DRIVING]
         return max(mine) if mine else -1
 
+    @staticmethod
+    def _unread(t: dict) -> bool:
+        """A command we know whose meaning in this form we do not: GetTagTypeSkillCD "> nothing" (5103 R2 / R4).
+        Garena ran it for players whose block skill had not been used yet, so it is not simply "cooling down".
+        Such a skill is treated as unreadable, as before."""
+        return t.get("Key") == "GetTagTypeSkillCD" and _num(t.get("Value")) <= 0
+
     def _passes(self, skill: dict, owner: int, ctx: Ctx) -> bool:
         for t in skill.get("Trigger") or []:
             try:
-                if t["Key"] in TAG_KEYS:  # Value is the tag, not a number to compare with
+                if self._unread(t):
+                    return False
+                if t["Key"] in VALUE_IS_TAG:  # Value is the tag, not a number to compare with
                     v = self._value(t["Key"], max(_num(t.get("Value"), 0), 0), owner, ctx)
                     if not self._cmp(v, t.get("Cmp", "IF"), 0):
                         return False
@@ -1572,6 +1786,10 @@ class Battle:
             return P_(bench(1 - team))
         if code == 102:
             return P_(self.members(team))
+        if code == 34:  # one other player of ours on court, at random (6001 "any other player on your side gains the
+            # same number": in the captures the stacks went to Kuroo and to one teammate, a different one each time)
+            pool = [p for p in on(team) if p != owner]
+            return P_([random.choice(pool)]) if pool else []
         if code == 108:
             return P_([p for p in on(team) if p != owner])
         if code == 109:  # own players of attack type arg (1 power / 2 quick, see IAttackType)
@@ -1725,6 +1943,38 @@ class Battle:
                         self._paid[(owner, v4)] = self._paid.get((owner, v4), 0.0) + n * step
                         for ent in self._targets(_num(e.get("V5"), 1), owner, ctx):
                             self.add_buff(ent, v4 + level - 1, n, owner, level)
+            elif k == "RemoveBuffByTag":
+                # V1 = target. All rows ask for tag 0, the morale awakening: it ends (2606 "the opponent is forced
+                # out of the Awakening", 5205 "your side exits the Awakening")
+                for ent in self._targets(v1, owner, ctx):
+                    for b in [b for b in self.buffs.get(ent, {}).values() if _tag(b.row) == 0]:
+                        self.remove_buff(ent, b.id, 99)
+                    self.morale_active[ent[1] if ent[0] == "t" else self.team_of(ent[1])] = 0
+            elif k == "AddBuffByEnterSchoolPlayer":
+                # one stack per player of a school on court: (school, buff, target), or (buff, target) for the
+                # school of the holder (recalling skills, "for every player from the same school")
+                if v1 in BUFFS:
+                    school, bid, target = self.schools.get(owner), self._inner_id(v1, level), v2
+                else:
+                    school, bid, target = v1, v2, v3
+                team = self.team_of(owner)
+                n = sum(1 for p in self.court(team) if self.schools.get(p) == school)
+                if n:
+                    for ent in self._targets(target, owner, ctx):
+                        self.add_buff(ent, bid, n, owner, level)
+            elif k == "AddBuffBySelfProperty":
+                # (property, per how much x10000, buff, target, card): 2510 "for every 10 % Reflex, 1 stack"
+                n = int(self.attr(owner, v1) * (10000 if v1 >= 7 else 1) // max(v2, 1))
+                if n > 0:
+                    for ent in self._targets(v4, owner, ctx, _num(e.get("V5"))):
+                        self.add_buff(ent, v3, n, owner, level)
+            elif k == "AddBuffBySelfMax":
+                # (100 max stamina, per how much, buff, target): one stack per V2 the holder's stamina is below
+                # the maximum (5704 "for every 8 points of difference")
+                n = int((ENERGY_MAX - self.energy.get(owner, ENERGY_MAX)) // max(v2, 1))
+                if v1 == 100 and n > 0:
+                    for ent in self._targets(v4, owner, ctx):
+                        self.add_buff(ent, v3, n, owner, level)
             elif k == "LetSkillCD":
                 row = SKILLS.get(v1)
                 if row and _num(row.get("CDType")):
@@ -1755,7 +2005,7 @@ class Battle:
     def _run(self, skill: dict, owner: int, level: int, ctx: Ctx, check: bool = True) -> bool:
         sid = skill["ID"]
         if check:
-            if (owner, sid) in self.cd:
+            if (owner, sid) in self.cd or (owner, sid) in self._korai_off:
                 return False
             need = _num(skill.get("RemainEnergy")) / 10000
             if need and self.energy.get(owner, 0) < need:
@@ -1794,7 +2044,7 @@ class Battle:
                     self._entered = sid
                     try:
                         for sk, lv in list(self.skills.get(owner, [])):
-                            if any(t.get("Key") == "SkillEnterCD" for t in sk.get("Trigger") or []):
+                            if any(t.get("Key") in ("SkillEnterCD", "SkillUniqueEnterCD") for t in sk.get("Trigger") or []):
                                 self._run(sk, owner, lv, Ctx("entercd", owner))
                     finally:
                         self._entered = None
@@ -1830,8 +2080,14 @@ class Battle:
             return "touch"
         if "TagTypeSkillCDComplete" in keys:
             return "cd"
-        if "SkillEnterCD" in keys:
+        if keys & {"SkillEnterCD", "SkillUniqueEnterCD"}:
             return "entercd"
+        if "IGetBuffType" in keys:
+            return "getdebuff"
+        if "OneFPSEnergyHeal" in keys:
+            return "heal"
+        if "GetPropertyFactor" in keys:
+            return "crit"  # once the power of the touch is known (crit_known), before it is used
         if "TeamBuffNumberChange" in keys:
             return "tbuff"
         if "BuffNumberChange" in keys:
@@ -1936,6 +2192,9 @@ class Battle:
             ok = True
             probe = Ctx("touch")
             for t in skill.get("Trigger") or []:
+                if self._unread(t):
+                    ok = False
+                    break
                 try:
                     self._value(t["Key"], _num(t.get("Args")), next(iter(self.cards)), probe)
                 except KeyError:
@@ -2138,6 +2397,10 @@ class Battle:
         self.history.append((team, ctx.link, ctx.formula, result, ctx.actor, crit))
         self.gain_morale(team, 6)
         self.fire(ctx)
+        self.last_skill[ctx.actor] = ctx.skill_id
+        tag = _stag(SKILLS.get(ctx.skill_id, {}))
+        if tag >= 0 and ctx.skill_id >= 100000:
+            self.last_tag[ctx.actor] = tag
         # a block jump that does not reach the ball (result 1) is not one of the team's touches:
         # captures of morale buff 300 ("8 touches") never count it (306 of 306), every other touch counts
         if not (ctx.formula == 6 and result == 1 and BLOCK_MISS_NO_TOUCH):
@@ -2183,9 +2446,12 @@ class Battle:
             # one rally); checked only at the next start, the lent skill was already gone
             self.fire(Ctx("start"), only=_count_tp7, strict=True)
         fresh, self._fresh = self._fresh, None
+        held = [(pid, sid) for pid in self.cards if KORAI_S3_POS1 and pid % TEAM_IDS == 0
+                for sid, bid in KORAI_S3.items() if self.stacks(("p", pid), bid)]
         self.tick(T_RALLY, spare=fresh)
         self.tick(T_OWN_SCORE, team=winner, spare=fresh)
         self.tick(T_OTHER_SCORE, team=1 - winner, spare=fresh)
+        self._korai_off = {(pid, sid) for pid, sid in held if not self.stacks(("p", pid), KORAI_S3[sid])}
         self._recover()
 
     # ------------------------------------------------ manual casts (ultimates, morale skill)
@@ -2228,7 +2494,7 @@ class Battle:
         for t in skill.get("Trigger") or []:
             key = t.get("Key")
             try:
-                if key in TAG_KEYS:
+                if key in VALUE_IS_TAG:
                     v = self._value(key, max(_num(t.get("Value"), 0), 0), owner, ctx)
                     ok = self._cmp(v, t.get("Cmp", "IF"), 0)
                 else:
@@ -2362,7 +2628,8 @@ class Battle:
                 list(self.points),
                 ({t: set(v) for t, v in self.front.items()}, {t: set(v) for t, v in self.was_front.items()},
                  dict(self.spent), dict(self.healed), dict(self._paid), getattr(self, "_crossed", False),
-                 list(self.morale_gained)))
+                 list(self.morale_gained), dict(self.last_skill), dict(self.last_tag),
+                 set(self._korai_off)))
 
     def restore(self, snap):
         buffs, cd, energy, morale, on, was, active, ever, behind, self.last_winner, slot, points, more = snap
@@ -2370,6 +2637,8 @@ class Battle:
         self.spent, self.healed, self._paid = dict(more[2]), dict(more[3]), dict(more[4])
         self._crossed = more[5] if len(more) > 5 else False
         self.morale_gained = list(more[6]) if len(more) > 6 else [0.0, 0.0]
+        self.last_skill, self.last_tag = dict(more[7]), dict(more[8])
+        self._korai_off = set(more[9])
         self.slot, self.points = dict(slot), list(points)
         self.ever_on_court, self.behind_libero = set(ever), set(behind)
         self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}
