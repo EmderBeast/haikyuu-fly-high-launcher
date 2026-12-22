@@ -112,6 +112,27 @@ KORAI_S3_POS1 = True
 KORAI_S3 = {57013162: 57013164, 57013163: 57013165}  # skill -> the buff it gives
 
 
+# Type 5 buffs, selector 5 / 7 (by skill tag): the player Ultimates of those tags, also the set and serve ones, which
+# are passive rows (PlayerSkillCDType 1, not DRIVING). Selector 5 was DRIVING only, selector 7 was not read: Aone's
+# 52032121 ("cooldown of opponents' Set skills +4") and Kageyama's 11094121 (Block skills +4) did nothing.
+TAG_CD_PASSIVE_ULTS = True
+# 52032121 also puts a set skill that is ready on cooldown (captures: all 14 opposing set skills reported a cooldown
+# right after it, 12 of them exactly 4). Selector 7 (11094121) only adds to running ones: ready block skills
+# reported 0 or nothing after it.
+CD_ADD_STARTS_READY = True
+# Skills whose OtherLastTouchBallIsCrit means the opponent's critical *spike* (5702 Resonance II 57025241: "When
+# the opponent player performs a Critical spike"; the table only asks for OtherFormulaResult of formula 5, which
+# any earlier spike satisfies). Others mean any critical play (11093131, 51011121).
+CRIT_SPIKE_ONLY = {57025241}
+# IsCurrentFormulaCrit: only a critical touch of the owner's own side (16013111 "When your players land Critical
+# Spikes"; every other skill with it speaks of the own player or side). False: the opponent's counted too.
+CRIT_OWN_SIDE = True
+# Skills that use up a buff which other skills of the same touch still ask for: they run after those (TP_ORDER is
+# off, so the list order decided). 59013131 (Hinata Jazz, TimePoint 3) removed the 59013111 stacks before the
+# TimePoint 2 skills 59015211 / 59015421 were checked: Garena gives both at that spike, we never gave 59015421.
+SPEND_LAST = {59013131}
+
+
 def _stag(skill: dict) -> int:
     """SkillTagType of a skill: 0 Power Attack (the table leaves the field out), 1 Quick Attack,
     2 Block, 3 Receive, 4 Serve, 5 Set; -1 = no tag."""
@@ -266,6 +287,14 @@ def bond_row(fid: int) -> dict | None:
     return TRAMMEL.get(SCHOOL_BOND.get(fid, 0) if fid < 100 else fid // 100)
 
 
+# Bonds whose skill list lines are not SkillCharacterID's first: line (= place of the listed row's character) -> who
+# the line's skills belong to. The tables do not tell, so read from the skill texts and the stat each line gives:
+# 1033 "YAKU's Receive and LEV's Quick Attack" has Quick in line 0 (game, friendly match 22.12.2026: Quick on Lev,
+# Receive on Yaku), 1023 the same with Kindaichi / Kunimi; 1210's line 0 is Satori's (Awareness to 0, DEF Technique)
+# and line 1 asks for Osamu's place relative to the owner, so it is Atsumu's.
+BOND_LINE_OWNERS = {1023: (1213, 1212), 1033: (1311, 1303), 1210: (5601, 5602, 5603)}
+
+
 def bond_owner(fid: int, tram: dict) -> int:
     """Character a bond's skill line belongs to ("self" of its effects, "I serve" of its triggers): the
     first line that has skills is SkillCharacterID's, the later ones the other characters' in
@@ -276,6 +305,9 @@ def bond_owner(fid: int, tram: dict) -> int:
     if not who or not row or row["TrammelID"] in BOND_SKILL_IDS:
         return who
     chars = BOND_LINES[row["TrammelID"]]
+    fixed = BOND_LINE_OWNERS.get(row["TrammelID"])
+    if fixed:
+        return fixed[chars.index(row["CharacterPropertyID"])]
     base = row["TrammelID"] * 100 + row["TrammelLevel"]
     lines = [k for k in range(len(chars)) if _list((SKILLLIST.get(base + 10 * k) or {}).get("Skillid"))]
     line = chars.index(row["CharacterPropertyID"])
@@ -969,9 +1001,9 @@ class Battle:
 
     def _cd_skills(self, pid: int, row) -> list[int] | None:
         """Skill ids of pid a cooldown buff (Type 5) acts on. ModifyTarget = [mode, selector, ...]:
-        selector 2 = the listed skills, 5 = ultimate-type skills with a listed tag, 6 = every Ultimate
-        (see SEL6_ALL; was read as Block Ultimates only),
-        3 = every skill. None = a selector we cannot read."""
+        selector 2 = the listed skills, 5 and 7 = player Ultimates with a listed tag, the passive set / serve
+        ones too (see TAG_CD_PASSIVE_ULTS), 6 = every Ultimate (see SEL6_ALL; was read as Block Ultimates
+        only), 3 = every skill. None = a selector we cannot read."""
         tg = _flat(row.get("ModifyTarget"))
         sel, rest = (tg[1] if len(tg) > 1 else 2), tg[2:]
         own = [sk for sk, _ in self.skills.get(pid, [])]
@@ -990,9 +1022,12 @@ class Battle:
             # keep theirs (taking every skill with a cooldown was worse)
             return [sk["ID"] for sk in own if _num(sk.get("Type")) & DRIVING
                     or (SEL6_PASSIVES and _num(sk.get("PlayerSkillCDType")) == 1)]
-        if sel in (5, 6):
-            tags = set(rest) if sel == 5 else {2}
-            return [sk["ID"] for sk in own if _num(sk.get("Type")) & DRIVING and _stag(sk) in tags]
+        if sel in (5, 6, 7):
+            if sel == 7 and not TAG_CD_PASSIVE_ULTS:
+                return None
+            tags = {2} if sel == 6 else set(rest)
+            return [sk["ID"] for sk in own if _stag(sk) in tags and (_num(sk.get("Type")) & DRIVING
+                    or (TAG_CD_PASSIVE_ULTS and sel != 6 and _num(sk.get("PlayerSkillCDType")) == 1))]
         return None
 
     def _cd_length(self, pid: int, skill: dict) -> int:
@@ -1024,11 +1059,16 @@ class Battle:
 
     def _cd_change(self, entity, row):
         amount = self._args(row)[0]
+        tg = _flat(row.get("ModifyTarget"))
+        starts = CD_ADD_STARTS_READY and amount > 0 and len(tg) > 1 and tg[0] == 0 and tg[1] == 5
         pids = [entity[1]] if entity[0] == "p" else self.members(entity[1])
         for pid in pids:
             for sid in self._cd_skills(pid, row) or []:
                 c = self.cd.get((pid, sid))
                 if not c:
+                    unit = _num(SKILLS.get(sid, {}).get("CDType"), 0)
+                    if starts and unit > 0:
+                        self.cd[(pid, sid)] = [unit, amount // 10000]
                     continue
                 if amount <= -900000:
                     self.cd.pop((pid, sid), None)
@@ -1477,6 +1517,9 @@ class Battle:
             return h[2] if h else 0
         if key == "Link":
             return ctx.link == arg
+        if (key == "IsCurrentFormulaCrit" and CRIT_OWN_SIDE and ctx.actor is not None
+                and self.team_of(ctx.actor) != team):
+            return False
         if key in ("IsFormulaCrit", "IsCurrentFormulaCrit") and ctx.event == "crit":
             return ctx.crit
         if key in ("IsFormulaCrit", "IsCurrentFormulaCrit"):
@@ -1726,6 +1769,10 @@ class Battle:
                 # "under 8 after the cut": Garena gives 5702's +15 % (57021141) only to players whose tag-2 skill
                 # was over 8 before (and got the -4): 5701 (10), the 12s - never 5104 (8) or 5802 (6), who hold
                 # the lent skill too (Garena 0 times, we 9 / 60)
+                return False
+        if skill.get("ID") in CRIT_SPIKE_ONLY:
+            last = self._last(1 - self.team_of(owner))
+            if not last or last[2] != 5 or not last[5]:
                 return False
         return True
 
@@ -2154,7 +2201,7 @@ class Battle:
             # touch (5302: his serve marks the team, the +40 % is for the next serve)
             rows.sort(key=lambda r: (_num(r[2].get("TimePoint"), 0), r[0]))
         else:
-            rows.sort(key=lambda r: r[0])
+            rows.sort(key=lambda r: (r[0], r[2]["ID"] in SPEND_LAST))
         if PROP_TP7_TOUCH:  # property checks (TimePoint 7) last: they look at what the others gave
             rows.sort(key=lambda r: _num(r[2].get("TimePoint")) == 7 and
                       {t.get("Key") for t in r[2].get("Trigger") or []} <= PROP_KEYS)
