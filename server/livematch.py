@@ -167,6 +167,8 @@ class LiveMatch:
         self.generate = True  # build rallies (engine + rallygen) instead of replaying captured ones
         self.stats = engine.stats_for(info)
         self.battle = skills.Battle(info, self.stats) if skills.AVAILABLE else None
+        if self.battle:
+            self.battle.display = True  # send the buffs' shown values (skills.SHOWN_TYPES)
         if self.battle:  # stage opponents start with the stage's stamina (stage.json LevelDown 7500 ->
             # 90 of 120 in the captured practice and Training Camp matches)
             row = matches.stage_row(matches.stage_of(info.room_args)) if hasattr(matches, "stage_row") else {}

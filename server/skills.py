@@ -425,6 +425,14 @@ class BuffChange:
     buff_id: int
     count: int
     cd: int
+    value: float | None = None  # shown value of one stack (share or points), see Battle.flush
+
+
+# the game's effect window reads a buff's number from FrameData.buff_modified_data, which Garena sends with
+# every buff of these types (captured matches, 22.12.2026); without it the client shows 0 for a worked-out one
+SHOWN_TYPES = {2, 5, 6, 13, 17, 21, 22}
+WORKED_OUT = {3, 9, 10, 12, 13, 15, 16, 18}  # ArgsType whose value can change while the buff stays
+TEAM_MORALE_PROPS = (7, 137)  # ArgsType 12 team properties we count: Morale, Morale gained in the match
 
 
 class Battle:
@@ -532,6 +540,8 @@ class Battle:
         self.history: list[tuple] = []  # (team, link, formula, result, player, crit) this rally
         self.casts: list[Cast] = []  # collected since the last flush
         self.changes: list[BuffChange] = []
+        self.display = False  # fill BuffChange.value (a live match); simulations do not need it
+        self.shown: dict[tuple, float] = {}  # (entity, buff) -> value the client has
         self.armed_fired: set = set()
 
     def _set_bonds(self, team: int):
@@ -624,9 +634,61 @@ class Battle:
 
     # ------------------------------------------------ helpers
     def flush(self):
+        if self.display:
+            self._show_values()
         casts, changes = self.casts, self.changes
         self.casts, self.changes = [], []
         return casts, changes
+
+    def _show_values(self):
+        """Puts the shown value on every buff change, and lists a worked-out buff again when its value is
+        not the one the client has any more (e.g. the stacks it counts grew). Changes nothing else."""
+        keep = [(b, getattr(b, "ratio_snap", None)) for have in self.buffs.values() for b in have.values()]
+        listed = set()
+        for c in self.changes:
+            if c.entity[0] == "e":
+                continue
+            key = (c.entity, c.buff_id)
+            b = self.buffs.get(c.entity, {}).get(c.buff_id)
+            if c.count and not b and c.buff_id in BUFFS:  # used up again within the same event
+                b = Buff(c.buff_id, BUFFS[c.buff_id], c.count, None,
+                         c.entity[1] if c.entity[0] == "p" else min(self.members(c.entity[1])))
+            if not c.count:
+                self.shown.pop(key, None)
+            elif self._shows(b):
+                c.value = self.shown[key] = self._shown_value(c.entity, b)
+                listed.add(key)
+        for entity, have in self.buffs.items():
+            for bid, b in have.items():
+                if ((entity, bid) in listed or _num(b.row.get("ArgsType"), 1) not in WORKED_OUT
+                        or not self._shows(b)):
+                    continue
+                v = self._shown_value(entity, b)
+                if self.shown.get((entity, bid)) != v:
+                    self.shown[(entity, bid)] = v
+                    self.changes.append(BuffChange(entity, bid, b.stacks, b.left or 0, v))
+        for b, snap in keep:
+            if snap is None:
+                b.__dict__.pop("ratio_snap", None)
+            else:
+                b.ratio_snap = snap
+
+    def _shows(self, b: Buff) -> bool:
+        """Whether we know the buff's value: an ArgsType we do not work out sends none (the client shows 0
+        as before) rather than a wrong number."""
+        t, at = _num(b.row.get("Type")), _num(b.row.get("ArgsType"), 1)
+        if t not in SHOWN_TYPES:
+            return False
+        if at == 12:
+            return self._args(b.row)[0] in TEAM_MORALE_PROPS
+        return at == 1 or at in WORKED_OUT or (at == 4 and t == 6)
+
+    def _shown_value(self, entity: tuple, b: Buff) -> float:
+        if entity[0] == "p":
+            owner = entity[1]
+        else:
+            owner = b.caster if self.team_of(b.caster) == entity[1] else min(self.members(entity[1]))
+        return round(self._buff_value(b, owner) / 10000, 6)
 
     @staticmethod
     def team_of(pid: int) -> int:
@@ -1177,6 +1239,12 @@ class Battle:
                 if n >= args[i]:
                     best = args[i + 1]
             return best
+        if at == 12 and len(args) >= 3 and args[0] in TEAM_MORALE_PROPS:
+            # team property args[0] times args[1] / 10000, capped at args[2] (captures: 26062201 [7, 10000, ..]
+            # showed 82 at 82 Morale; it fell through to args[0], so e.g. Morale 120 x 0.33 % counted as 0.07 %)
+            team = self.team_of(owner)
+            v = (self.morale[team] if args[0] == 7 else self.morale_gained[team]) * args[1]
+            return min(v, args[2]) if args[2] > 0 else v
         if at == 13 and len(args) >= 3:  # share of the caster's current property, capped
             # Garena uses the caster's buffed value (captures: Oikawa SF 55015426 gave teammates the
             # full +1.0 Strength cap); buffs that copy stats are left out of it to avoid loops
@@ -2676,7 +2744,7 @@ class Battle:
                 ({t: set(v) for t, v in self.front.items()}, {t: set(v) for t, v in self.was_front.items()},
                  dict(self.spent), dict(self.healed), dict(self._paid), getattr(self, "_crossed", False),
                  list(self.morale_gained), dict(self.last_skill), dict(self.last_tag),
-                 set(self._korai_off)))
+                 set(self._korai_off), dict(self.shown)))
 
     def restore(self, snap):
         buffs, cd, energy, morale, on, was, active, ever, behind, self.last_winner, slot, points, more = snap
@@ -2686,6 +2754,7 @@ class Battle:
         self.morale_gained = list(more[6]) if len(more) > 6 else [0.0, 0.0]
         self.last_skill, self.last_tag = dict(more[7]), dict(more[8])
         self._korai_off = set(more[9])
+        self.shown = dict(more[10])
         self.slot, self.points = dict(slot), list(points)
         self.ever_on_court, self.behind_libero = set(ever), set(behind)
         self.buffs = {e: {k: Buff(b.id, b.row, b.stacks, b.left, b.caster, b.level, list(b.lefts) if b.lefts else None, b.snap, b.wide, b.fixed) for k, b in have.items()}

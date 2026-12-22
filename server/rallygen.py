@@ -287,6 +287,19 @@ def _skills(f, casts, buffs):
         info = f.buff_data.changed_buffs.add(buff_id=b.buff_id, count=b.count, cd=b.cd)
         info.target.entity_type = 0 if b.entity[0] == "p" else 1
         info.target.entity_id = b.entity[1]
+        if b.value is not None:
+            _shown_value(f, info.target, b)
+
+
+def _shown_value(f, target, b):
+    """buff_modified_data: the value the effect window shows for this buff, one per buff and frame."""
+    for d in f.buff_modified_data:
+        if d.buff_id == b.buff_id and d.team_member == target:
+            d.values[:] = [b.value]
+            return
+    d = f.buff_modified_data.add(buff_id=b.buff_id)
+    d.team_member.CopyFrom(target)
+    d.values.append(b.value)
 
 
 def _extras(fr, t: Touch, ann: int):
