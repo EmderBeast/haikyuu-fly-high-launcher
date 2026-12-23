@@ -2666,6 +2666,11 @@ class Battle:
                     failed.append((pid, sid, reason))
         return offered, failed
 
+    def set_ult_ready(self, pid: int) -> bool:
+        """The player has a Set ultimate that is not cooling down."""
+        return any(_stag(s) == 5 and _num(s.get("SkillUniqueType")) == 1 and not self.cd.get((pid, s["ID"]))
+                   for s, _ in self.skills.get(pid, []))
+
     def silenced(self, pid: int, skill: dict, gate: str) -> bool:
         """An ultimate of this gate the player cannot cast now (Type 16 buff, see SILENCE_GATE)."""
         if _num(skill.get("SkillUniqueType")) != 1:

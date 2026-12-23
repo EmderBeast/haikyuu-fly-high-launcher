@@ -32,6 +32,7 @@ TEAM_IDS = 13
 K_ADVANTAGE = 0.8
 MAX_CROSS = 20
 JOB_LIBERO = 4  # battleconstant MaxCrossNetNum
+JOB_SETTER = 3  # playerlist Job
 # receives / digs / saves weigh in as if ~4.5x stronger (ln 1.5): Garena's digs came up perfect far more
 # often than the raw spike-vs-dig power suggests (best fit on the captured touches, scratch fit3.py)
 CATCH_BIAS = 1.5
@@ -185,7 +186,8 @@ def power(stats: dict, pid: int, formula: int, rng=random, multiplier: float = 1
             attr, prop = fast, ATTR_FAST
     rate, dmg, bonus = crit_stats(get, formula, prop)
     # crit stats are percentages stored x10000 (2500 = 25 %), already divided
-    crit = rng.random() < min(rate, 0.8) or bool(battle and battle.force_crit(pid, formula))
+    # no cap, as Garena: 2158 of 2166 captured attacks with a chance of 100 % or more were critical, 80-99 % as shown
+    crit = rng.random() < rate or bool(battle and battle.force_crit(pid, formula))
     if battle and ctx is not None:  # skills for a critical touch count for this touch
         battle.crit_known(ctx, crit)
         attr = get(prop)
@@ -322,6 +324,8 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
     inputs = inputs or {}
     chosen: dict[tuple, tuple] = {}  # (team, gate) -> (player, skill) for the coming touch
     windows = [0]
+    # is the user's morale button already on screen? (the setup frame shows a gauge that was full before this rally)
+    shown = bool(battle and battle.morale_ready(user))
     if battle:
         battle.rally_start(set(court.stance[HOST]) | set(court.stance[GUEST]), set(behind_libero),
                            {t: court.front(t) for t in (HOST, GUEST)},
@@ -330,11 +334,14 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
 
     def add(formula, pid, link, opp: Power | None, last_result: int, forced: int | None = None,
             opp_ball: float | None = None) -> Step:
+        nonlocal shown
         team = team_of(pid)
-        morale_cast = bool(battle and team == user and inputs.get("morale") is not None
+        # the user's morale skill starts with the first touch after the press, whoever touches the ball (Garena, club
+        # contest captures: also on the opponent's serve); waiting for an own touch lost it for the rest of the rally
+        morale_cast = bool(battle and inputs.get("morale") is not None
                            and len(steps) >= inputs["morale"] and battle.cast_morale(user))
-        ai_morale = bool(battle and (team != user or policy) and not morale_cast and battle.cast_morale(team))  # the AI releases it at once
-        ready_before = bool(battle and battle.morale_ready(user))
+        auto_cast = bool(battle and policy and not morale_cast and battle.cast_morale(user))
+        ai_morale = bool(battle and team != user and not (morale_cast or auto_cast) and battle.cast_morale(team))  # the AI releases it at once
         pick_ = chosen.pop((team, GATE.get(formula)), None)
         mine = bool(battle and pick_ and pick_[0] == pid)
         # the touch is played with the chosen ultimate: the skills that look at the touch's skill (tag checks
@@ -405,8 +412,10 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
                 st.morale_cd = (team, battle.morale_active[team])
             st.casts, st.buffs = map(list, battle.flush())
             st.morale_cast = morale_cast
-            st.morale_team = user if morale_cast else (team if ai_morale else None)
-            st.morale_ready = not ready_before and battle.morale_ready(user)
+            st.morale_team = user if morale_cast or auto_cast else (team if ai_morale else None)
+            # as soon as the gauge is full, also when a skill filled it between two touches (rally start, net crossing)
+            st.morale_ready = not shown and battle.morale_ready(user)
+            shown = battle.morale_ready(user)
         steps.append(st)
         return st
 
@@ -500,6 +509,9 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
             weights_ = [stats.get(p, {}).get(ATTR[formula], 1) + 1 for p in pool]
             return rng.choices(pool, weights=weights_)[0]
         if formula == SET:
+            setters = [p for p in court.stance[team] if court.jobs.get(p) == JOB_SETTER and p not in exclude]
+            if len(setters) == 2:
+                return two_setters(*setters)
             if setter not in exclude:
                 return setter
             return stand_in_setter(team, exclude)
@@ -515,6 +527,16 @@ def simulate(court, serve_team: int, stats: dict, rng=random, battle=None, input
         if formula == BLOCK:
             return rng.choice(court.front(team))
         return rng.choice(ids)
+
+    def two_setters(a, b_):
+        """Two setters on court: Garena has no fixed one. The higher Set stat set in 71 % of the captured free sets
+        (465 of 657), in 81 % when only he had his Set ultimate ready (70 of 86) and in 54 % when only the other one
+        had it (101 of 188)."""
+        value = (lambda p: battle.attr(p, ATTR[SET])) if battle else (lambda p: stats.get(p, {}).get(ATTR[SET], 0))
+        strong, weak = (a, b_) if value(a) >= value(b_) else (b_, a)
+        ready = (lambda p: battle.set_ult_ready(p)) if battle else (lambda p: False)
+        chance = {(True, False): 0.81, (False, True): 0.54}.get((ready(strong), ready(weak)), 0.71)
+        return strong if rng.random() < chance else weak
 
     def set_dmg(st):
         """Crit damage of a critical set's toucher as the set would count it now (None: no such set)."""

@@ -240,6 +240,8 @@ class LiveMatch:
     def apply_subs(self):
         """The user's substitutions take effect (start of the next rally)."""
         for team, on, off in self.pending_subs:
+            if off == self.libero[team]:  # another libero takes his place, also while he is on court for someone
+                self.libero[team] = on    # (captured: no swap in the frames, the new one just stands there)
             base = self.stance[team]
             if off in base:
                 base[base.index(off)] = on
@@ -267,14 +269,23 @@ class LiveMatch:
         rep = P.PVPFormationChangeS2C(session=self.info.session, order=self.order)
         self.order += 1
         court = set(self.stance[HOST]) | {on for t, on, off in self.pending_subs if t == HOST}
+        libero = self.libero[HOST]
+        for t, on, off in self.pending_subs:
+            if t == HOST and off == libero:
+                libero = on
         for on, off in zip(req.subs.on_stage, req.subs.off_stage):
+            # libero for libero (captured: request with "off" = the libero's place) counts as a substitution
+            swap_libero = off == libero and self.jobs.get(on) == engine.JOB_LIBERO
             ok = (self.subs_left[HOST] > 0 and on in self.valid and on < 13 and off < 13
-                  and on not in court and on != self.libero[HOST] and off in court)
+                  and on not in court and on != libero and (off in court or swap_libero))
             if not ok:
                 continue
             self.pending_subs = [s for s in self.pending_subs if s[1] != off]  # a sub-in subbed out again
             self.pending_subs.append((HOST, on, off))
-            court = (court - {off}) | {on}
+            if swap_libero:
+                libero = on
+            else:
+                court = (court - {off}) | {on}
             self.subs_left[HOST] -= 1
             rep.subs.on_stage.append(on)
             rep.subs.off_stage.append(off)
